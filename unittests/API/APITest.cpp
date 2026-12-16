@@ -13,6 +13,7 @@
 #include <hermes/VM/sh_config.h>
 #include <hermes/hermes.h>
 #include <hermes_sandbox/HermesSandboxRuntime.h>
+#include <jsi/SerializationDelegate.h>
 #include <jsi/decorator.h>
 #include <jsi/instrumentation.h>
 #include <jsi/test/testlib.h>
@@ -3469,6 +3470,73 @@ void waitForSerializationStateDtors(std::atomic<int> &dtors, int expected) {
   }
 }
 } // namespace
+
+TEST_P(HermesSerializationTest, DelegateMixedGraph) {
+  auto *writer = castInterface<IDelegatedSerialization>(rt.get());
+  auto *reader = castInterface<IDelegatedSerialization>(rt2.get());
+  ASSERT_NE(writer, nullptr);
+  ASSERT_NE(reader, nullptr);
+  auto state = std::make_shared<SerializationState>(42, nullptr);
+  auto input = eval(R"(
+    var reads = 0;
+    var callback = () => {};
+    var graph = {get count() { return ++reads; }, callback, alias: callback};
+    graph.self = graph;
+    graph
+  )");
+  input.getObject(*rt).setNativeState(*rt, state);
+  int visits = 0;
+  uint32_t external = 0;
+  auto serialized = writer->serializeWithDelegate(
+      input, [&](uint32_t id, const Value &item) {
+        ++visits;
+        if (!item.getObject(*rt).isFunction(*rt))
+          return false;
+        external = id;
+        return true;
+      });
+  EXPECT_EQ(visits, 2);
+  EXPECT_EQ(eval("reads").getNumber(), 1);
+  EXPECT_THROW(serializationInterface2->deserialize(serialized), JSError);
+  for (int i = 0; i < 2; ++i) {
+    int resolutions = 0;
+    auto copy = reader->deserializeWithDelegate(serialized, [&](uint32_t id) {
+      EXPECT_EQ(id, external);
+      ++resolutions;
+      return Value(Object(*rt2));
+    });
+    auto obj = copy.getObject(*rt2);
+    EXPECT_EQ(resolutions, 1);
+    EXPECT_EQ(obj.getNativeState<SerializationState>(*rt2), state);
+    EXPECT_EQ(obj.getProperty(*rt2, "count").getNumber(), 1);
+    EXPECT_TRUE(Value::strictEquals(*rt2, copy, obj.getProperty(*rt2, "self")));
+    EXPECT_TRUE(Value::strictEquals(
+        *rt2, obj.getProperty(*rt2, "callback"), obj.getProperty(*rt2, "alias")));
+  }
+}
+
+TEST_P(HermesSerializationTest, DelegateErrors) {
+  auto *api = castInterface<IDelegatedSerialization>(rt.get());
+  ASSERT_NE(api, nullptr);
+  EXPECT_THROW(
+      api->serializeWithDelegate(
+          eval("({})"), [&](uint32_t, const Value &) -> bool {
+            throw JSError(*rt, "write");
+          }),
+      JSError);
+  auto serialized = api->serializeWithDelegate(
+      eval("new Uint8Array(4)"), [&](uint32_t, const Value &item) {
+        return item.getObject(*rt).isArrayBuffer(*rt);
+      });
+  EXPECT_THROW(
+      api->deserializeWithDelegate(serialized, [&](uint32_t) -> Value {
+        throw JSError(*rt, "read");
+      }),
+      JSError);
+  EXPECT_THROW(
+      api->deserializeWithDelegate(serialized, [](uint32_t) { return Value(1); }),
+      JSError);
+}
 
 TEST_P(HermesSerializationTest, SerializeNativeState) {
   // An object without native state must not gain one.
