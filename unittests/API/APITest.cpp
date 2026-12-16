@@ -3443,6 +3443,25 @@ TEST_P(HermesSerializationTest, SerializeManyExternalBuffersWithTransfer) {
   }
 }
 
+TEST_P(HermesSerializationTest, DelegateProxyDetection) {
+  auto *api = castInterface<IDelegatedSerialization>(rt.get());
+  ASSERT_NE(api, nullptr);
+  auto proxy = eval(R"(
+    new Proxy([42], {
+      has() { throw new Error("has"); },
+      get() { throw new Error("get"); },
+      getPrototypeOf() { throw new Error("prototype"); }
+    })
+  )");
+  EXPECT_TRUE(api->isProxy(proxy));
+  EXPECT_TRUE(api->isProxy(eval("new Proxy({}, {})")));
+  EXPECT_TRUE(api->isProxy(eval("new Proxy(() => {}, {})")));
+  EXPECT_FALSE(api->isProxy(eval("[]")));
+  EXPECT_FALSE(api->isProxy(eval("({})")));
+  EXPECT_FALSE(api->isProxy(eval("Symbol()")));
+  EXPECT_FALSE(api->isProxy(Value(42)));
+}
+
 TEST_P(HermesSerializationTest, DelegateMixedGraph) {
   auto *writer = castInterface<IDelegatedSerialization>(rt.get());
   auto *reader = castInterface<IDelegatedSerialization>(rt2.get());
