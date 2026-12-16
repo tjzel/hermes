@@ -760,6 +760,9 @@ class HermesRuntimeImpl final : public HermesRuntime,
   ICast *castInterface(const jsi::UUID &interfaceUUID) override;
 
 #ifdef JSI_UNSTABLE
+  bool isProxy(const jsi::Value &value) const override {
+    return value.isObject() && vm::vmcast<vm::JSObject>(phv(value))->isProxyObject();
+  }
   std::shared_ptr<jsi::Serialized> serializeWithDelegate(
       const jsi::Value &value,
       const Write &write) override;
