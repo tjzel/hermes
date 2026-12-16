@@ -94,14 +94,18 @@ struct SerializationValueInfo
 /// is referenced multiple times. We also supply a custom "LookupKey"
 /// (SerializationValueInfo) to compare a potentially unserialized HermesValue
 /// to a serialized entry. See SerializationValueInfo for more info.
-using SerializationValueDenseMap = llvh::
-    DenseMap<SerializationManagedValue *, uint32_t, SerializationValueInfo>;
+struct SerializationValueDenseMap
+    : llvh::DenseMap<SerializationManagedValue *, uint32_t, SerializationValueInfo> {
+  WriteExternal write;
+};
 
 /// After deserializing a Record with a serialization ID, store create a mapping
 /// of the ID to the deserialized HermesValue. This allows the "Reference"
 /// records to find the appropriate HermesValue.
-using DeserializationValueDenseMap =
-    llvh::DenseMap<uint32_t, SerializationManagedValue *>;
+struct DeserializationValueDenseMap
+    : llvh::DenseMap<uint32_t, SerializationManagedValue *> {
+  ReadExternal read;
+};
 
 ExecutionStatus serializeImpl(
     Runtime &runtime,
@@ -1311,11 +1315,18 @@ CallResult<PseudoHandle<JSDataView>> deserializeDataView(
   if (LLVM_UNLIKELY(res == ExecutionStatus::EXCEPTION)) {
     return ExecutionStatus::EXCEPTION;
   }
+  if (!vmisa<JSArrayBuffer>(*res)) {
+    return runtime.raiseError("Invalid structured clone backing buffer");
+  }
   lv.buffer = vmcast<JSArrayBuffer>(*res);
 
   uint32_t byteLength = deserializeUInt32(content);
   uint32_t byteOffset = deserializeUInt32(content);
 
+  if (!lv.buffer->attached() ||
+      uint64_t(byteOffset) + byteLength > lv.buffer->size()) {
+    return runtime.raiseError("Invalid structured clone view bounds");
+  }
   lv.self = JSDataView::create(runtime, runtime.dataViewPrototype);
 
   lv.self->setBuffer(runtime, *lv.buffer, byteOffset, byteLength);
@@ -1391,6 +1402,9 @@ CallResult<PseudoHandle<JSTypedArrayBase>> deserializeTypedArray(
   if (LLVM_UNLIKELY(bufferRes == ExecutionStatus::EXCEPTION)) {
     return ExecutionStatus::EXCEPTION;
   }
+  if (!vmisa<JSArrayBuffer>(*bufferRes)) {
+    return runtime.raiseError("Invalid structured clone backing buffer");
+  }
   lv.buffer = vmcast<JSArrayBuffer>(*bufferRes);
 
   // 16.3 Otherwise, set value to a new typed array object in targetRealm, using
@@ -1409,6 +1423,10 @@ CallResult<PseudoHandle<JSTypedArrayBase>> deserializeTypedArray(
   uint8_t width = lv.self->getByteWidth();
   uint32_t byteLength = deserializeUInt32(content);
   uint32_t offset = deserializeUInt32(content);
+  if (!lv.buffer->attached() ||
+      uint64_t(offset) + byteLength > lv.buffer->size()) {
+    return runtime.raiseError("Invalid structured clone view bounds");
+  }
   JSTypedArrayBase::setBuffer(
       runtime, *lv.self, *lv.buffer, offset, byteLength, width);
   return createPseudoHandle(*lv.self);
@@ -1478,6 +1496,21 @@ ExecutionStatus serializeImpl(
         getUInt8FromSerializedType(SerializedValue::Type::PrimitiveString));
     serializeString(runtime, serialized, stringPrim, memoryMap);
     return ExecutionStatus::RETURNED;
+  }
+
+  if (memoryMap.write) {
+    uint32_t id = offsets.size();
+    auto handled = memoryMap.write(id, value);
+    if (LLVM_UNLIKELY(handled == ExecutionStatus::EXCEPTION)) {
+      return ExecutionStatus::EXCEPTION;
+    }
+    if (*handled) {
+      offsets.push_back(content.size());
+      content.push_back(getUInt8FromSerializedType(SerializedValue::Type::External));
+      appendValueToBuffer<uint32_t>(content, id);
+      memoryMap[&runtime.serializationValues_.add(*value, hash)] = id;
+      return ExecutionStatus::RETURNED;
+    }
   }
 
   // 5. If it is a Symbol, then throw a "DataCloneError" DOMException
@@ -1773,7 +1806,16 @@ CallResult<HermesValue> deserializeImpl(
   LocalsRAII lraii{runtime, &lv};
   uint32_t id = deserializeUInt32(curr);
 
-  if (typeTag == SerializedValue::Type::Boolean) {
+  if (typeTag == SerializedValue::Type::External) {
+    if (!memoryMap.read) {
+      return runtime.raiseError("Missing structured clone delegate");
+    }
+    auto resolved = memoryMap.read(id);
+    if (LLVM_UNLIKELY(resolved == ExecutionStatus::EXCEPTION)) {
+      return ExecutionStatus::EXCEPTION;
+    }
+    lv.self = *resolved;
+  } else if (typeTag == SerializedValue::Type::Boolean) {
     // 6. Otherwise, if serialized.[[Type]] is "Boolean", then set value to a
     // new Boolean object in targetRealm whose [[BooleanData]] internal slot
     // value is serialized.[[BooleanData]]
@@ -2220,9 +2262,11 @@ ExecutionStatus reportDeserializedObjects(
 CallResult<SerializedValue> serialize_RJS(
     Runtime &runtime,
     Handle<> value,
-    SerializedObjectCallback onObject) {
+    SerializedObjectCallback onObject,
+    WriteExternal write) {
   SerializedValue serialized;
   SerializationValueDenseMap memoryMap;
+  memoryMap.write = write;
   auto cleanUp = llvh::make_scope_exit(
       [&memoryMap]() { freeDataAfterSerialization(memoryMap); });
 
@@ -2241,11 +2285,13 @@ CallResult<SerializedValue> serialize_RJS(
 CallResult<HermesValue> deserialize(
     Runtime &runtime,
     const SerializedValue &serialized,
-    SerializedObjectCallback onObject) {
+    SerializedObjectCallback onObject,
+    ReadExternal read) {
   if (serialized.content.empty()) {
     return runtime.raiseError("Cannot deserialize empty serialization data");
   }
   DeserializationValueDenseMap memoryMap;
+  memoryMap.read = read;
   auto cleanUp = llvh::make_scope_exit(
       [&memoryMap]() { freeDataAfterDeserialization(memoryMap); });
   const uint8_t *start = serialized.content.data();

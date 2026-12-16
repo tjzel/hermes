@@ -24,6 +24,10 @@ namespace vm {
 using SerializedObjectCallback =
     llvh::function_ref<ExecutionStatus(uint32_t id, Handle<JSObject> obj)>;
 
+using WriteExternal =
+    llvh::function_ref<CallResult<bool>(uint32_t, Handle<>)>;
+using ReadExternal = llvh::function_ref<CallResult<HermesValue>(uint32_t)>;
+
 /// Produced by serialized or serializedWithTransfer, this encapsulates all
 /// serialized data of JS Value and, if applicable, any transferred JS Values.
 /// This object should only be used to deserialize JS values into a runtime via
@@ -85,6 +89,7 @@ class SerializedValue {
     Array,
     Object,
     Reference,
+    External,
     LastPrimitive = PrimitiveString,
     TypedArray_first = DataView + 1,
     TypedArray_last = Map - 1,
@@ -117,7 +122,8 @@ class SerializedValue {
 CallResult<SerializedValue> serialize_RJS(
     Runtime &runtime,
     Handle<> value,
-    SerializedObjectCallback onObject = {});
+    SerializedObjectCallback onObject = {},
+    WriteExternal write = {});
 
 /// Deserializes the SerializedValue \p serialized following the structure clone
 /// algorithm. The SerializedValue \p serialized must be created by
@@ -126,7 +132,8 @@ CallResult<SerializedValue> serialize_RJS(
 CallResult<HermesValue> deserialize(
     Runtime &runtime,
     const SerializedValue &serialized,
-    SerializedObjectCallback onObject = {});
+    SerializedObjectCallback onObject = {},
+    ReadExternal read = {});
 
 /// Serializes a HermesValue \p value. Given the length property of \p
 /// transferList, it will transfer everything at index [0, length - 1] out of
