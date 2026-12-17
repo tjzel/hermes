@@ -275,6 +275,24 @@ class JSI_EXPORT Serialized {
 
 class JSI_EXPORT SerializationDelegate {
  public:
+  enum Kind : uint32_t {
+    Symbol = 1u << 0,
+    Function = 1u << 1,
+    HostObject = 1u << 2,
+    Proxy = 1u << 3,
+    PlainObject = 1u << 4,
+    Array = 1u << 5,
+    Map = 1u << 6,
+    Set = 1u << 7,
+    Other = 1u << 8,
+    WithNativeState = 1u << 9,
+    All = ~uint32_t{0},
+  };
+
+  virtual uint32_t interests() const {
+    return All;
+  }
+
   virtual bool write(uint32_t id, const Value& value) = 0;
   virtual Value read(Runtime& runtime, uint32_t id) const = 0;
   virtual ~SerializationDelegate() = default;
@@ -287,11 +305,11 @@ class JSI_EXPORT SerializationDelegate {
 class JSI_EXPORT ISerialization : public ICast {
  public:
   static constexpr jsi::UUID uuid{
-      0xc519f09a,
-      0xc3cd,
-      0x4ca1,
-      0x82e0,
-      0xc0efa19bc9f1};
+      0x5bc617a1,
+      0xfea6,
+      0x4693,
+      0x8726,
+      0x864c7a48ddda};
 
   /// Serializes the given Value \p value using the structured clone algorithm.
   /// It returns a shared pointer of an opaque Serialized object that can be

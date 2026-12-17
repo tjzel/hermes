@@ -1812,6 +1812,34 @@ jsi::Array HermesRuntimeImpl::deserializeWithTransfer(
   return array;
 }
 
+static jsi::SerializationDelegate::Kind serializationKind(
+    vm::Runtime &runtime,
+    vm::JSObject *obj) {
+  using Kind = jsi::SerializationDelegate::Kind;
+  if (!obj)
+    return Kind::Symbol;
+  if (obj->isProxyObject())
+    return Kind::Proxy;
+  if (obj->isHostObject())
+    return Kind::HostObject;
+  switch (obj->getKind()) {
+    case vm::CellKind::JSObjectKind:
+      return obj->getParent(runtime) == *runtime.objectPrototype
+          ? Kind::PlainObject
+          : Kind::Other;
+    case vm::CellKind::JSArrayKind:
+      return Kind::Array;
+    case vm::CellKind::JSMapKind:
+      return obj->getParent(runtime) == *runtime.mapPrototype ? Kind::Map
+                                                              : Kind::Other;
+    case vm::CellKind::JSSetKind:
+      return obj->getParent(runtime) == *runtime.setPrototype ? Kind::Set
+                                                              : Kind::Other;
+    default:
+      return vm::vmisa<vm::Callable>(obj) ? Kind::Function : Kind::Other;
+  }
+}
+
 std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithDelegate(
     const jsi::Value &value,
     std::shared_ptr<jsi::SerializationDelegate> delegate) {
@@ -1821,9 +1849,24 @@ std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithDelegate(
   vm::GCScope gcScope(runtime_);
   vm::PinnedHermesValue numberStorage;
   NativeStates nativeStates;
+  using Kind = jsi::SerializationDelegate::Kind;
+  const auto interests = delegate->interests();
+  auto collect = collectNativeStates(nativeStates);
   auto visit = [&](uint32_t id, vm::Handle<> input) -> vm::CallResult<bool> {
+    auto obj = vm::Handle<vm::JSObject>::dyn_vmcast(input);
+    bool selected = interests == Kind::All ||
+        (interests & serializationKind(runtime_, *obj));
+    if (!selected && (interests & Kind::WithNativeState)) {
+      if (!obj || !findNativeState(obj))
+        return false;
+      selected = true;
+    }
     try {
-      return delegate->write(id, valueFromHermesValue(*input));
+      if (selected && delegate->write(id, valueFromHermesValue(*input)))
+        return true;
+      if (obj)
+        collect(id, obj);
+      return false;
     } catch (const jsi::JSError &error) {
       return runtime_.setThrownValue(hvFromValue(error.value()));
     } catch (const std::exception &error) {
@@ -1832,10 +1875,7 @@ std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithDelegate(
     }
   };
   auto result = vm::serialize_RJS(
-      runtime_,
-      vmHandleFromValue(value, &numberStorage),
-      collectNativeStates(nativeStates),
-      visit);
+      runtime_, vmHandleFromValue(value, &numberStorage), {}, visit);
   checkStatus(result.getStatus());
   return std::make_shared<DelegatedHermesSerialized>(
       *result, std::move(nativeStates), std::move(delegate));
