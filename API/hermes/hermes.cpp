@@ -782,7 +782,8 @@ class HermesRuntimeImpl final : public HermesRuntime,
 
 #ifdef JSI_UNSTABLE
   bool isProxy(const jsi::Value &value) const override {
-    return value.isObject() && vm::vmcast<vm::JSObject>(phv(value))->isProxyObject();
+    return value.isObject() &&
+        vm::vmcast<vm::JSObject>(phv(value))->isProxyObject();
   }
   std::shared_ptr<jsi::Serialized> serializeWithDelegate(
       const jsi::Value &value,
@@ -1818,9 +1819,13 @@ std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithDelegate(
     }
   };
   auto result = vm::serialize_RJS(
-      runtime_, vmHandleFromValue(value, &numberStorage), collectNativeStates(nativeStates), visit);
+      runtime_,
+      vmHandleFromValue(value, &numberStorage),
+      collectNativeStates(nativeStates),
+      visit);
   checkStatus(result.getStatus());
-  return std::make_shared<BoundHermesSerialized>(*result, std::move(nativeStates));
+  return std::make_shared<BoundHermesSerialized>(
+      *result, std::move(nativeStates));
 }
 
 std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeBound(

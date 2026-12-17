@@ -21,8 +21,7 @@ namespace vm {
 using SerializedObjectCallback =
     llvh::function_ref<void(uint32_t, Handle<JSObject>)>;
 
-using WriteExternal =
-    llvh::function_ref<CallResult<bool>(uint32_t, Handle<>)>;
+using WriteExternal = llvh::function_ref<CallResult<bool>(uint32_t, Handle<>)>;
 using ReadExternal = llvh::function_ref<CallResult<HermesValue>(uint32_t)>;
 
 class DeserializedObjects final {

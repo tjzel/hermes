@@ -1499,7 +1499,8 @@ ExecutionStatus serializeImpl(
     }
     if (*handled) {
       offsets.push_back(content.size());
-      content.push_back(getUInt8FromSerializedType(SerializedValue::Type::External));
+      content.push_back(
+          getUInt8FromSerializedType(SerializedValue::Type::External));
       appendValueToBuffer<uint32_t>(content, id);
       memoryMap[&runtime.serializationValues_.add(*value, hash)] = id;
       return ExecutionStatus::RETURNED;

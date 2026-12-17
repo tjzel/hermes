@@ -3478,8 +3478,8 @@ TEST_P(HermesSerializationTest, DelegateMixedGraph) {
   input.getObject(*rt).setNativeState(*rt, state);
   int visits = 0;
   uint32_t external = 0;
-  auto serialized = writer->serializeWithDelegate(
-      input, [&](uint32_t id, const Value &item) {
+  auto serialized =
+      writer->serializeWithDelegate(input, [&](uint32_t id, const Value &item) {
         ++visits;
         if (!item.getObject(*rt).isFunction(*rt))
           return false;
@@ -3502,8 +3502,48 @@ TEST_P(HermesSerializationTest, DelegateMixedGraph) {
     EXPECT_EQ(obj.getProperty(*rt2, "count").getNumber(), 1);
     EXPECT_TRUE(Value::strictEquals(*rt2, copy, obj.getProperty(*rt2, "self")));
     EXPECT_TRUE(Value::strictEquals(
-        *rt2, obj.getProperty(*rt2, "callback"), obj.getProperty(*rt2, "alias")));
+        *rt2,
+        obj.getProperty(*rt2, "callback"),
+        obj.getProperty(*rt2, "alias")));
   }
+}
+
+TEST_P(HermesSerializationTest, DelegatePreservesResolvedNativeState) {
+  auto *writer = castInterface<IDelegatedSerialization>(rt.get());
+  auto *reader = castInterface<IDelegatedSerialization>(rt2.get());
+  ASSERT_NE(writer, nullptr);
+  ASSERT_NE(reader, nullptr);
+  auto original = std::make_shared<NativeState>();
+  auto resolved = std::make_shared<NativeState>();
+  auto input = eval("({first: {}, external: {}})");
+  auto root = input.getObject(*rt);
+  auto first = root.getPropertyAsObject(*rt, "first");
+  auto external = root.getPropertyAsObject(*rt, "external");
+  first.setNativeState(*rt, original);
+  external.setNativeState(*rt, original);
+  auto packet =
+      writer->serializeWithDelegate(input, [&](uint32_t, const Value &item) {
+        if (!Object::strictEquals(*rt, item.asObject(*rt), external)) {
+          return false;
+        }
+        first.setNativeState(*rt, std::make_shared<NativeState>());
+        return true;
+      });
+  auto copy = reader
+                  ->deserializeWithDelegate(
+                      packet,
+                      [&](uint32_t) {
+                        Object result(*rt2);
+                        result.setNativeState(*rt2, resolved);
+                        return Value(std::move(result));
+                      })
+                  .asObject(*rt2);
+  auto firstCopy = copy.getPropertyAsObject(*rt2, "first");
+  auto externalCopy = copy.getPropertyAsObject(*rt2, "external");
+  ASSERT_TRUE(firstCopy.hasNativeState(*rt2));
+  ASSERT_TRUE(externalCopy.hasNativeState(*rt2));
+  EXPECT_EQ(firstCopy.getNativeState<NativeState>(*rt2), original);
+  EXPECT_EQ(externalCopy.getNativeState<NativeState>(*rt2), resolved);
 }
 
 TEST_P(HermesSerializationTest, DelegateErrors) {
@@ -3511,7 +3551,8 @@ TEST_P(HermesSerializationTest, DelegateErrors) {
   ASSERT_NE(api, nullptr);
   EXPECT_THROW(
       api->serializeWithDelegate(
-          eval("({})"), [&](uint32_t, const Value &) -> bool {
+          eval("({})"),
+          [&](uint32_t, const Value &) -> bool {
             throw JSError(*rt, "write");
           }),
       JSError);
@@ -3520,12 +3561,12 @@ TEST_P(HermesSerializationTest, DelegateErrors) {
         return item.getObject(*rt).isArrayBuffer(*rt);
       });
   EXPECT_THROW(
-      api->deserializeWithDelegate(serialized, [&](uint32_t) -> Value {
-        throw JSError(*rt, "read");
-      }),
+      api->deserializeWithDelegate(
+          serialized, [&](uint32_t) -> Value { throw JSError(*rt, "read"); }),
       JSError);
   EXPECT_THROW(
-      api->deserializeWithDelegate(serialized, [](uint32_t) { return Value(1); }),
+      api->deserializeWithDelegate(
+          serialized, [](uint32_t) { return Value(1); }),
       JSError);
 }
 
