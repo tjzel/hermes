@@ -94,14 +94,11 @@ struct SerializationValueInfo
 /// is referenced multiple times. We also supply a custom "LookupKey"
 /// (SerializationValueInfo) to compare a potentially unserialized HermesValue
 /// to a serialized entry. See SerializationValueInfo for more info.
-using SerializationValueDenseMap = llvh::
+using SerializedIDs = llvh::
     DenseMap<SerializationManagedValue *, uint32_t, SerializationValueInfo>;
-
-/// After deserializing a Record with a serialization ID, store create a mapping
-/// of the ID to the deserialized HermesValue. This allows the "Reference"
-/// records to find the appropriate HermesValue.
-using DeserializationValueDenseMap =
-    llvh::DenseMap<uint32_t, SerializationManagedValue *>;
+struct SerializationValueDenseMap : SerializedIDs {
+  SerializedObjectCallback onObject;
+};
 
 ExecutionStatus serializeImpl(
     Runtime &runtime,
@@ -113,7 +110,7 @@ CallResult<HermesValue> deserializeImpl(
     Runtime &runtime,
     const SerializedValue &serialized,
     const uint8_t *&curr,
-    DeserializationValueDenseMap &memoryMap);
+    DeserializedObjects &memoryMap);
 
 /// Convert a 64-bit hash value to a 32-bit hash value by adding the top and
 /// bottom bits.
@@ -273,15 +270,14 @@ CallResult<PseudoHandle<StringPrimitive>> deserializeString(
     Runtime &runtime,
     const SerializedValue &serialized,
     const uint8_t *&curr,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   const std::vector<uint8_t> &strings = serialized.strings;
   const std::vector<uint32_t> &offsets = serialized.offsets;
   uint32_t strId = deserializeUInt32(curr);
 
   // If we've deserialized this string before, return the cached String
-  if (auto it = memoryMap.find(strId); it != memoryMap.end()) {
-    return createPseudoHandle(
-        vmcast<StringPrimitive>(it->getSecond()->value()));
+  if (auto *value = memoryMap.lookup(strId)) {
+    return createPseudoHandle(vmcast<StringPrimitive>(value->value()));
   }
 
   // Get the starting offset for where the string encoding is stored
@@ -318,7 +314,7 @@ CallResult<PseudoHandle<StringPrimitive>> deserializeString(
   // Cache the deserialized string
   auto *valuePtr = &runtime.serializationValues_.add(
       HermesValue::encodeStringValue(str), str->getOrComputeHash());
-  memoryMap[strId] = valuePtr;
+  memoryMap.add(strId, valuePtr);
 
   return createPseudoHandle(str);
 }
@@ -346,7 +342,7 @@ CallResult<PseudoHandle<JSRegExp>> deserializeRegExp(
     Runtime &runtime,
     const SerializedValue &serialized,
     const uint8_t *&curr,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   struct : Locals {
     PinnedValue<JSRegExp> self;
     PinnedValue<StringPrimitive> pattern;
@@ -505,7 +501,7 @@ CallResult<PseudoHandle<JSError>> deserializeJsError(
     Runtime &runtime,
     const SerializedValue &serialized,
     const uint8_t *&content,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   struct : Locals {
     PinnedValue<JSError> self;
     PinnedValue<StringPrimitive> str;
@@ -640,7 +636,7 @@ ExecutionStatus deserializeMapEntries(
     const SerializedValue &serialized,
     const uint8_t *&content,
     Handle<JSMap> selfMap,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   struct : Locals {
     PinnedValue<> key;
     PinnedValue<> value;
@@ -755,7 +751,7 @@ ExecutionStatus deserializeSetElements(
     const SerializedValue &serialized,
     const uint8_t *&content,
     Handle<JSSet> selfSet,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   struct : Locals {
     PinnedValue<> tmp;
   } lv;
@@ -973,7 +969,7 @@ ExecutionStatus deserializeProperties(
     const SerializedValue &serialized,
     const uint8_t *&content,
     Handle<JSObject> selfObject,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   struct : Locals {
     PinnedValue<StringPrimitive> keyStrPrim;
     PinnedValue<SymbolID> keySym;
@@ -1035,7 +1031,7 @@ ExecutionStatus deserializeArrayProperties(
     const SerializedValue &serialized,
     const uint8_t *&content,
     Handle<JSArray> selfArray,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   struct : Locals {
     PinnedValue<> val;
   } lv;
@@ -1298,7 +1294,7 @@ CallResult<PseudoHandle<JSDataView>> deserializeDataView(
     Runtime &runtime,
     const SerializedValue &serialized,
     const uint8_t *&content,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   // 1. Let deserializedArrayBuffer be ?
   // StructuredDeserialize(serialized.[[ArrayBufferSerialized]], targetRealm,
   // memory).
@@ -1377,7 +1373,7 @@ CallResult<PseudoHandle<JSTypedArrayBase>> deserializeTypedArray(
     SerializedValue::Type typeTag,
     const SerializedValue &serialized,
     const uint8_t *&content,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   struct : Locals {
     PinnedValue<JSTypedArrayBase> self;
     PinnedValue<JSArrayBuffer> buffer;
@@ -1499,6 +1495,9 @@ ExecutionStatus serializeImpl(
   // records can use to reference this object.
   uint32_t typeTagOffset = content.size();
   uint32_t id = offsets.size();
+  if (memoryMap.onObject) {
+    memoryMap.onObject(id, selfObjHandle);
+  }
 
   // Place a dummy value for the type tag for now, then write the object id.
   content.push_back(0);
@@ -1707,7 +1706,7 @@ CallResult<HermesValue> deserializeImpl(
     Runtime &runtime,
     const SerializedValue &serialized,
     const uint8_t *&curr,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   // The first byte should indicate the type of value we're deserializing
   auto typeTag = deserializeSerializedType(curr);
   // 1. If memory was not supplied, let memory be an empty map.
@@ -1718,8 +1717,7 @@ CallResult<HermesValue> deserializeImpl(
   // guarantee an entry exists.
   if (typeTag == SerializedValue::Type::Reference) {
     auto id = deserializeUInt32(curr);
-    if (auto it = memoryMap.find(id); it != memoryMap.end()) {
-      auto managedValue = it->second;
+    if (auto *managedValue = memoryMap.lookup(id)) {
       return managedValue->value();
     }
     llvm_unreachable("Cannot find matching value for the Reference Record.");
@@ -1917,8 +1915,10 @@ CallResult<HermesValue> deserializeImpl(
   // value while we finish deserializing, which could reference this value
   // again. Also, map the object id to the ManagedValue for potential reuse
   // later.
-  memoryMap[id] = &runtime.serializationValues_.add(
-      *lv.self, getUInt32Hash(runtime.gcStableHashHermesValue(*lv.self)));
+  memoryMap.add(
+      id,
+      &runtime.serializationValues_.add(
+          *lv.self, getUInt32Hash(runtime.gcStableHashHermesValue(*lv.self))));
 
   // 24. If deep is true, then:
   if (deep) {
@@ -2029,6 +2029,9 @@ CallResult<PseudoHandle<ArrayStorage>> prepareTransferListForSerialization(
     auto *valuePtr = &runtime.serializationValues_.add(transferableHv, hash);
     uint32_t id = serialized.offsets.size();
     memoryMap[valuePtr] = id;
+    if (memoryMap.onObject) {
+      memoryMap.onObject(id, Handle<JSObject>::vmcast(&valuePtr->value()));
+    }
     // Write a dummy location until the actual serialization of the item comes.
     serialized.offsets.push_back(0);
 
@@ -2112,7 +2115,7 @@ ExecutionStatus serializeTransferList(
 std::vector<uint32_t> deserializeTransferList(
     Runtime &runtime,
     SerializedValue &serialized,
-    DeserializationValueDenseMap &memoryMap) {
+    DeserializedObjects &memoryMap) {
   // 2. Let transferredValues be a new empty List.
   std::vector<uint32_t> transferredIds;
   // 3. For each transferDataHolder of
@@ -2141,7 +2144,7 @@ std::vector<uint32_t> deserializeTransferList(
     // 5. Set memory[transferDataHolder] to value.
     auto *valuePtr = &runtime.serializationValues_.add(
         res.getHermesValue(), runtime.gcStableHashJSObject(res.get()));
-    memoryMap[i] = valuePtr;
+    memoryMap.add(i, valuePtr);
 
     // 6. Append value to transferredValues.
     transferredIds.push_back(i);
@@ -2154,26 +2157,28 @@ void freeDataAfterSerialization(SerializationValueDenseMap &memoryMap) {
     value->markAsFree();
   }
 }
-void freeDataAfterDeserialization(DeserializationValueDenseMap &memoryMap) {
-  for (auto [_, value] : memoryMap) {
+
+} // namespace
+
+DeserializedObjects::~DeserializedObjects() {
+  for (auto [_, value] : values_) {
     value->markAsFree();
   }
 }
 
-void cleanUpAfterDeserializeWithTransfer(
-    SerializedValue &serialized,
-    DeserializationValueDenseMap &memoryMap) {
-  // Free any held data so GC can clean it up
-  freeDataAfterDeserialization(memoryMap);
-  // Clear the content buffer so the SerializedValue is invalidated.
-  serialized.content.clear();
+Handle<JSObject> DeserializedObjects::getObject(uint32_t id) const {
+  auto *value = lookup(id);
+  assert(value && "Missing deserialized object");
+  return Handle<JSObject>::vmcast(&value->value());
 }
 
-} // namespace
-
-CallResult<SerializedValue> serialize_RJS(Runtime &runtime, Handle<> value) {
+CallResult<SerializedValue> serialize_RJS(
+    Runtime &runtime,
+    Handle<> value,
+    SerializedObjectCallback onObject) {
   SerializedValue serialized;
   SerializationValueDenseMap memoryMap;
+  memoryMap.onObject = onObject;
   auto cleanUp = llvh::make_scope_exit(
       [&memoryMap]() { freeDataAfterSerialization(memoryMap); });
 
@@ -2186,25 +2191,20 @@ CallResult<SerializedValue> serialize_RJS(Runtime &runtime, Handle<> value) {
 
 CallResult<HermesValue> deserialize(
     Runtime &runtime,
-    const SerializedValue &serialized) {
+    const SerializedValue &serialized,
+    DeserializedObjects &memoryMap) {
   if (serialized.content.empty()) {
     return runtime.raiseError("Cannot deserialize empty serialization data");
   }
-  DeserializationValueDenseMap memoryMap;
-  auto cleanUp = llvh::make_scope_exit(
-      [&memoryMap]() { freeDataAfterDeserialization(memoryMap); });
   const uint8_t *start = serialized.content.data();
-  auto deserializedRes = deserializeImpl(runtime, serialized, start, memoryMap);
-  if (LLVM_UNLIKELY(deserializedRes == ExecutionStatus::EXCEPTION)) {
-    return ExecutionStatus::EXCEPTION;
-  }
-  return *deserializedRes;
+  return deserializeImpl(runtime, serialized, start, memoryMap);
 }
 
 CallResult<SerializedValue> serializeWithTransfer_RJS(
     Runtime &runtime,
     Handle<> value,
-    Handle<JSArray> transferList) {
+    Handle<JSArray> transferList,
+    SerializedObjectCallback onObject) {
   // This will hold the copy of the `transferList`. This is because the
   // serialization process can run arbitrary JS, potentially modifying the
   // original JSArray `transferList`. However, StructuredSerializeWithTransfer
@@ -2218,6 +2218,7 @@ CallResult<SerializedValue> serializeWithTransfer_RJS(
   SerializedValue serialized;
   // 1. Let memory be an empty map.
   SerializationValueDenseMap memoryMap;
+  memoryMap.onObject = onObject;
   auto cleanUp = llvh::make_scope_exit(
       [&memoryMap]() { freeDataAfterSerialization(memoryMap); });
 
@@ -2249,15 +2250,13 @@ CallResult<SerializedValue> serializeWithTransfer_RJS(
 
 CallResult<PseudoHandle<JSArray>> deserializeWithTransfer(
     Runtime &runtime,
-    SerializedValue &serialized) {
+    SerializedValue &serialized,
+    DeserializedObjects &memoryMap) {
   if (serialized.content.empty()) {
     return runtime.raiseError("Cannot deserialize empty serialization data");
   }
-  // 1. Let memory be an empty map.
-  DeserializationValueDenseMap memoryMap;
-  auto cleanUp = llvh::make_scope_exit([&memoryMap, &serialized]() {
-    cleanUpAfterDeserializeWithTransfer(serialized, memoryMap);
-  });
+  auto cleanUp =
+      llvh::make_scope_exit([&serialized]() { serialized.content.clear(); });
   // 2-3: Handled in the helper.
   std::vector<uint32_t> transferredIds =
       deserializeTransferList(runtime, serialized, memoryMap);
@@ -2267,19 +2266,21 @@ CallResult<PseudoHandle<JSArray>> deserializeWithTransfer(
   // targetRealm, memory).
   // Deserialize the main serialized value, which is located at the front of
   // serialized.content
+  struct : Locals {
+    PinnedValue<> deserialized;
+    PinnedValue<JSArray> result;
+  } lv;
+  LocalsRAII lraii(runtime, &lv);
+
   const uint8_t *start = serialized.content.data();
   auto valRes = deserializeImpl(runtime, serialized, start, memoryMap);
   if (LLVM_UNLIKELY(valRes == ExecutionStatus::EXCEPTION)) {
     return ExecutionStatus::EXCEPTION;
   }
+  lv.deserialized = *valRes;
 
   // 5. Return { [[Deserialized]]: deserialized, [[TransferredValues]]:
   // transferredValues }.
-  struct : Locals {
-    PinnedValue<JSArray> result;
-  } lv;
-  LocalsRAII lraii(runtime, &lv);
-
   auto transferLen = transferredIds.size();
   auto arrayLen = transferLen + 1;
   auto ret = JSArray::create(runtime, arrayLen, arrayLen);
@@ -2298,7 +2299,7 @@ CallResult<PseudoHandle<JSArray>> deserializeWithTransfer(
       *lv.result,
       runtime,
       0,
-      SmallHermesValue::encodeHermesValue(*valRes, runtime));
+      SmallHermesValue::encodeHermesValue(*lv.deserialized, runtime));
 
   // At this point, all objects are deserialized and the result Array is
   // allocated. No other allocation needs to happen.

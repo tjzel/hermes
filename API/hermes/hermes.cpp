@@ -7,6 +7,7 @@
 
 #include <hermes/hermes.h>
 
+#include "llvh/ADT/ArrayRef.h"
 #include "llvh/Support/Compiler.h"
 
 #include "hermes/ADT/ManagedChunkedList.h"
@@ -194,29 +195,69 @@ struct UUIDInfo : llvh::DenseMapInfo<jsi::UUID> {
 };
 
 #ifdef JSI_UNSTABLE
+/// The jsi::NativeState of serialized objects, keyed by object ID.
+using NativeStateEntry = std::pair<uint32_t, std::shared_ptr<jsi::NativeState>>;
+using NativeStates = std::vector<NativeStateEntry>;
+
 /// HermesSerialized represents a jsi::Serialized object produced by the Hermes
 /// runtime. HermesSerialized is hidden from users, who should remain unaware of
 /// the serialized type. However, it provides the implementation of the
 /// `getPrivate` function that allows Hermes runtimes to obtain the
-/// vm::SerializedValue object that actually holds the serialized data.
-class HermesSerialized final : public jsi::Serialized {
+/// HermesSerialized object that actually holds the serialized data.
+class HermesSerialized : public jsi::Serialized {
  public:
   vm::SerializedValue serialized_;
 
-  HermesSerialized(vm::SerializedValue &serializedValue)
-      : serialized_(std::move(serializedValue)) {}
+  explicit HermesSerialized(vm::SerializedValue &value)
+      : serialized_(std::move(value)) {}
+
+  virtual llvh::ArrayRef<NativeStateEntry> nativeStates() const {
+    return {};
+  }
 
   static const void *getHermesSerializedSecret() {
     static const uint8_t hidden = 0;
     return &hidden;
   }
 
+  /// \return \p serialized as a HermesSerialized, or nullptr if it was not
+  /// produced by a Hermes runtime.
+  static HermesSerialized *fromSerialized(jsi::Serialized &serialized) {
+    return static_cast<HermesSerialized *>(
+        serialized.getPrivate(getHermesSerializedSecret()));
+  }
+
+  static HermesSerialized &get(jsi::Serialized *serialized) {
+    if (LLVM_UNLIKELY(!serialized)) {
+      throw jsi::JSINativeException("serialized cannot be null");
+    }
+    auto *packet = fromSerialized(*serialized);
+    if (LLVM_UNLIKELY(!packet)) {
+      throw jsi::JSINativeException(
+          "Cannot deserialize non-Hermes serialized objects");
+    }
+    return *packet;
+  }
+
   void *getPrivate(const void *secretAddr) override {
     if (secretAddr == getHermesSerializedSecret()) {
-      return &serialized_;
+      return this;
     }
     return nullptr;
   }
+};
+
+class BoundHermesSerialized final : public HermesSerialized {
+ public:
+  BoundHermesSerialized(vm::SerializedValue &value, NativeStates states)
+      : HermesSerialized(value), states_(std::move(states)) {}
+
+  llvh::ArrayRef<NativeStateEntry> nativeStates() const override {
+    return states_;
+  }
+
+ private:
+  NativeStates states_;
 };
 #endif
 } // namespace
@@ -748,11 +789,49 @@ class HermesRuntimeImpl final : public HermesRuntime,
   jsi::Array deserializeWithTransfer(
       std::unique_ptr<jsi::Serialized> &serialized) override;
 
+  std::shared_ptr<jsi::Serialized> serializeBound(
+      const jsi::Value &value) override;
+  std::unique_ptr<jsi::Serialized> serializeBoundWithTransfer(
+      const jsi::Value &value,
+      const jsi::Array &transferList) override;
+
   const vm::SerializedValue *getHermesSerializedValue(
       const jsi::Serialized &serialized) const override;
   const std::shared_ptr<jsi::Serialized> makeSerialized(
       vm::SerializedValue &value) const override;
+
+  /// Serialize \p value with the structured clone algorithm, calling
+  /// \p onObject for every serialized object if it is set.
+  vm::SerializedValue serializeValue(
+      const jsi::Value &value,
+      vm::SerializedObjectCallback onObject);
+
+  /// Serialize \p value with the structured clone algorithm, transferring the
+  /// values in \p transferList and calling \p onObject for every serialized
+  /// object if it is set.
+  vm::SerializedValue serializeValueWithTransfer(
+      const jsi::Value &value,
+      const jsi::Array &transferList,
+      vm::SerializedObjectCallback onObject);
+
+  /// \return a callback for the VM serializer that adds to \p nativeStates
+  /// the object ID and the jsi::NativeState of every serialized object that
+  /// carries a jsi::NativeState.
+  auto collectNativeStates(NativeStates &nativeStates);
+
+  void attachNativeStates(
+      llvh::ArrayRef<NativeStateEntry> nativeStates,
+      const vm::DeserializedObjects &objects);
 #endif
+
+  struct NativeStateContext;
+  NativeStateContext *findNativeState(vm::Handle<vm::JSObject> h);
+
+  /// Attach \p state to \p h, replacing any native state \p h already has.
+  /// \p h must not be a Proxy or a HostObject.
+  void defineNativeState(
+      vm::Handle<vm::JSObject> h,
+      std::shared_ptr<jsi::NativeState> state);
 
   void setEventLoopControl(IEventLoopControl *eventLoopControl) override;
   IEventLoopControl *getEventLoopControl() override;
@@ -1635,40 +1714,97 @@ jsi::ICast *HermesRuntimeImpl::castInterface(const jsi::UUID &interfaceUUID) {
 }
 
 #ifdef JSI_UNSTABLE
+auto HermesRuntimeImpl::collectNativeStates(NativeStates &nativeStates) {
+  return [this, &nativeStates](uint32_t id, vm::Handle<vm::JSObject> obj) {
+    if (auto *context = findNativeState(obj)) {
+      nativeStates.emplace_back(id, context->state);
+    }
+  };
+}
+
+void HermesRuntimeImpl::attachNativeStates(
+    llvh::ArrayRef<NativeStateEntry> nativeStates,
+    const vm::DeserializedObjects &objects) {
+  for (const auto &[id, state] : nativeStates) {
+    vm::GCScopeMarkerRAII marker{runtime_};
+    defineNativeState(objects.getObject(id), state);
+  }
+}
+
 std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serialize(
     const jsi::Value &value) {
-  vm::GCScope gcScope(runtime_);
-  vm::PinnedHermesValue numberStorage;
-  auto serializedRes =
-      vm::serialize_RJS(runtime_, vmHandleFromValue(value, &numberStorage));
-  checkStatus(serializedRes.getStatus());
-  return std::make_shared<HermesSerialized>(*serializedRes);
+  vm::SerializedValue serialized = serializeValue(value, {});
+  return std::make_shared<HermesSerialized>(serialized);
 }
 
 jsi::Value HermesRuntimeImpl::deserialize(
     const std::shared_ptr<jsi::Serialized> &serialized) {
-  if (LLVM_UNLIKELY(!serialized)) {
-    throw jsi::JSINativeException("serialized cannot be null");
-  }
-
-  void *privateSerialized =
-      serialized->getPrivate(HermesSerialized::getHermesSerializedSecret());
-  if (LLVM_UNLIKELY(!privateSerialized)) {
-    throw jsi::JSINativeException(
-        "Cannot deserialize non-Hermes serialized objects");
-  }
-
+  auto &packet = HermesSerialized::get(serialized.get());
   vm::GCScope gcScope(runtime_);
-  auto serializedValue =
-      reinterpret_cast<vm::SerializedValue *>(privateSerialized);
-  auto deserializedRes = vm::deserialize(runtime_, *serializedValue);
-  checkStatus(deserializedRes.getStatus());
-  return valueFromHermesValue(*deserializedRes);
+  vm::DeserializedObjects objects;
+  auto result = vm::deserialize(runtime_, packet.serialized_, objects);
+  checkStatus(result.getStatus());
+  auto value = valueFromHermesValue(*result);
+  attachNativeStates(packet.nativeStates(), objects);
+  return value;
 }
 
 std::unique_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithTransfer(
     const jsi::Value &value,
     const jsi::Array &transferList) {
+  vm::SerializedValue serialized =
+      serializeValueWithTransfer(value, transferList, {});
+  return std::make_unique<HermesSerialized>(serialized);
+}
+
+jsi::Array HermesRuntimeImpl::deserializeWithTransfer(
+    std::unique_ptr<jsi::Serialized> &serialized) {
+  auto &packet = HermesSerialized::get(serialized.get());
+  vm::GCScope gcScope(runtime_);
+  auto owner = std::move(serialized);
+  vm::DeserializedObjects objects;
+  auto result =
+      vm::deserializeWithTransfer(runtime_, packet.serialized_, objects);
+  checkStatus(result.getStatus());
+  auto array = add<jsi::Array>(result->getHermesValue());
+  attachNativeStates(packet.nativeStates(), objects);
+  return array;
+}
+
+std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeBound(
+    const jsi::Value &value) {
+  NativeStates nativeStates;
+  vm::SerializedValue serialized =
+      serializeValue(value, collectNativeStates(nativeStates));
+  return std::make_shared<BoundHermesSerialized>(
+      serialized, std::move(nativeStates));
+}
+
+std::unique_ptr<jsi::Serialized> HermesRuntimeImpl::serializeBoundWithTransfer(
+    const jsi::Value &value,
+    const jsi::Array &transferList) {
+  NativeStates nativeStates;
+  vm::SerializedValue serialized = serializeValueWithTransfer(
+      value, transferList, collectNativeStates(nativeStates));
+  return std::make_unique<BoundHermesSerialized>(
+      serialized, std::move(nativeStates));
+}
+
+vm::SerializedValue HermesRuntimeImpl::serializeValue(
+    const jsi::Value &value,
+    vm::SerializedObjectCallback onObject) {
+  vm::GCScope gcScope(runtime_);
+  vm::PinnedHermesValue numberStorage;
+  auto serializedRes = vm::serialize_RJS(
+      runtime_, vmHandleFromValue(value, &numberStorage), onObject);
+  checkStatus(serializedRes.getStatus());
+  return std::move(*serializedRes);
+}
+
+vm::SerializedValue HermesRuntimeImpl::serializeValueWithTransfer(
+    const jsi::Value &value,
+    const jsi::Array &transferList,
+    vm::SerializedObjectCallback onObject) {
   if (LLVM_UNLIKELY(!vm::vmisa<vm::JSArray>(phv(transferList)))) {
     throw jsi::JSINativeException("Transfer array must not be a Proxy.");
   }
@@ -1677,52 +1813,23 @@ std::unique_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithTransfer(
 
   auto arrHandle = vm::Handle<vm::JSArray>::vmcast(&phv(transferList));
   auto serializedRes = vm::serializeWithTransfer_RJS(
-      runtime_, vmHandleFromValue(value, &numberStorage), arrHandle);
+      runtime_, vmHandleFromValue(value, &numberStorage), arrHandle, onObject);
   checkStatus(serializedRes.getStatus());
-
-  return std::make_unique<HermesSerialized>(*serializedRes);
-}
-
-jsi::Array HermesRuntimeImpl::deserializeWithTransfer(
-    std::unique_ptr<jsi::Serialized> &serialized) {
-  if (LLVM_UNLIKELY(!serialized)) {
-    throw jsi::JSINativeException("serialized cannot be null");
-  }
-
-  void *privateSerialized =
-      serialized->getPrivate(HermesSerialized::getHermesSerializedSecret());
-  if (LLVM_UNLIKELY(!privateSerialized)) {
-    throw jsi::JSINativeException(
-        "Cannot deserialize non-Hermes serialized objects");
-  }
-
-  vm::GCScope gcScope(runtime_);
-  auto *serializedValue =
-      reinterpret_cast<vm::SerializedValue *>(privateSerialized);
-  auto deserializedRes =
-      vm::deserializeWithTransfer(runtime_, *serializedValue);
-  serialized.reset();
-  checkStatus(deserializedRes.getStatus());
-
-  return add<jsi::Array>(deserializedRes->getHermesValue());
+  return std::move(*serializedRes);
 }
 
 const vm::SerializedValue *HermesRuntimeImpl::getHermesSerializedValue(
     const jsi::Serialized &serialized) const {
-  const void *secret = HermesSerialized::getHermesSerializedSecret();
-  void *privateSerialized =
-      const_cast<jsi::Serialized *>(&serialized)->getPrivate(secret);
-
-  const vm::SerializedValue *serializedValue =
-      reinterpret_cast<vm::SerializedValue *>(privateSerialized);
-
-  return serializedValue;
+  auto *hermesSerialized = HermesSerialized::fromSerialized(
+      const_cast<jsi::Serialized &>(serialized));
+  return hermesSerialized ? &hermesSerialized->serialized_ : nullptr;
 }
 
 const std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::makeSerialized(
     ::hermes::vm::SerializedValue &value) const {
   return std::make_unique<HermesSerialized>(value);
 }
+
 #endif
 
 void HermesRuntimeImpl::setEventLoopControl(
@@ -2552,27 +2659,12 @@ std::shared_ptr<jsi::HostObject> HermesRuntimeImpl::getHostObject(
 }
 
 bool HermesRuntimeImpl::hasNativeState(const jsi::Object &obj) {
-  vm::GCScope gcScope(runtime_);
-  auto h = handle(obj);
-  if (h->isProxyObject() || h->isHostObject()) {
-    return false;
-  }
-  vm::NamedPropertyDescriptor desc;
-  return vm::JSObject::getOwnNamedDescriptor(
-      h,
-      runtime_,
-      vm::Predefined::getSymbolID(vm::Predefined::InternalPropertyNativeState),
-      desc);
+  return findNativeState(handle(obj)) != nullptr;
 }
 
 void HermesRuntimeImpl::setNativeState(
     const jsi::Object &obj,
     std::shared_ptr<jsi::NativeState> state) {
-  struct : public vm::Locals {
-    vm::PinnedValue<vm::NativeState> ns;
-  } lv;
-  vm::LocalsRAII lraii(runtime_, &lv);
-
   vm::GCScope gcScope(runtime_);
   auto h = handle(obj);
   if (h->isProxyObject()) {
@@ -2580,21 +2672,35 @@ void HermesRuntimeImpl::setNativeState(
   } else if (h->isHostObject()) {
     throw jsi::JSINativeException("native state unsupported on HostObject");
   }
+  defineNativeState(h, std::move(state));
+}
+
+void HermesRuntimeImpl::defineNativeState(
+    vm::Handle<vm::JSObject> h,
+    std::shared_ptr<jsi::NativeState> state) {
+  assert(
+      !h->isProxyObject() && !h->isHostObject() &&
+      "native state unsupported on Proxy and HostObject");
+  struct : public vm::Locals {
+    vm::PinnedValue<vm::NativeState> ns;
+  } lv;
+  vm::LocalsRAII lraii(runtime_, &lv);
+
   // Allocate a NativeStateBox on the C++ heap and use it as context of
   // NativeState. The box also carries a reference to the runtime so the
   // Release callback can queue destruction to the finalizer thread.
   auto *nativeStateCtx = new NativeStateContext{std::move(state), *this};
   lv.ns = vm::NativeState::create(
       runtime_, nativeStateCtx, NativeStateContext::finalize);
+  // NB: If setting the property failed, then the NativeState cell will soon
+  // be unreachable, and when it's later finalized, the shared_ptr will be
+  // deleted.
   auto res = vm::JSObject::defineOwnProperty(
       h,
       runtime_,
       vm::Predefined::getSymbolID(vm::Predefined::InternalPropertyNativeState),
       vm::DefinePropertyFlags::getDefaultNewPropertyFlags(),
       lv.ns);
-  // NB: If setting the property failed, then the NativeState cell will soon
-  // be unreachable, and when it's later finalized, the shared_ptr will be
-  // deleted.
   checkStatus(res.getStatus());
   if (!*res) {
     throw jsi::JSINativeException(
@@ -2604,23 +2710,28 @@ void HermesRuntimeImpl::setNativeState(
 
 std::shared_ptr<jsi::NativeState> HermesRuntimeImpl::getNativeState(
     const jsi::Object &obj) {
-  vm::GCScope gcScope(runtime_);
-  assert(hasNativeState(obj) && "object lacks native state");
-  auto h = handle(obj);
-  vm::NamedPropertyDescriptor desc;
-  bool exists = vm::JSObject::getOwnNamedDescriptor(
-      h,
-      runtime_,
-      vm::Predefined::getSymbolID(vm::Predefined::InternalPropertyNativeState),
-      desc);
-  (void)exists;
-  assert(exists && "hasNativeState lied");
-  // Raw pointers below.
+  auto *context = findNativeState(handle(obj));
+  assert(context && "object lacks native state");
+  return context->state;
+}
+
+HermesRuntimeImpl::NativeStateContext *HermesRuntimeImpl::findNativeState(
+    vm::Handle<vm::JSObject> h) {
+  if (h->isProxyObject() || h->isHostObject()) {
+    return nullptr;
+  }
   vm::NoAllocScope scope(runtime_);
-  vm::NativeState *ns = vm::vmcast<vm::NativeState>(
-      vm::JSObject::getNamedSlotValueUnsafe(*h, runtime_, desc)
+  auto desc = vm::HiddenClass::findPropertyNoAlloc(
+      h->getClass(runtime_),
+      runtime_,
+      vm::Predefined::getSymbolID(vm::Predefined::InternalPropertyNativeState));
+  if (!desc) {
+    return nullptr;
+  }
+  auto *ns = vm::vmcast<vm::NativeState>(
+      vm::JSObject::getNamedSlotValueUnsafe(*h, runtime_, *desc)
           .getObject(runtime_));
-  return reinterpret_cast<NativeStateContext *>(ns->context())->state;
+  return static_cast<NativeStateContext *>(ns->context());
 }
 
 void HermesRuntimeImpl::setExternalMemoryPressure(

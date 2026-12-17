@@ -18,6 +18,8 @@
 #include <jsi/test/testlib.h>
 
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <tuple>
 
 using namespace facebook::jsi;
@@ -3438,6 +3440,285 @@ TEST_P(HermesSerializationTest, SerializeManyExternalBuffersWithTransfer) {
                       .getArrayBuffer(*rt2);
     EXPECT_EQ(buffer.data(*rt2)[0], i);
   }
+}
+
+TEST_P(HermesSerializationTest, SerializeNativeState) {
+  // An object without native state must not gain one.
+  auto plain = deserializeAsObject(evalAndSerialize("({a: 1})"));
+  EXPECT_FALSE(plain.hasNativeState(*rt));
+
+  auto state = std::make_shared<NativeState>();
+  auto obj = eval("({a: 1})").getObject(*rt);
+  obj.setNativeState(*rt, state);
+  auto serialized = serializationInterface->serializeBound(Value(*rt, obj));
+
+  // The copy shares the very same jsi::NativeState instance.
+  auto copy = deserializeAsObject(serialized);
+  ASSERT_TRUE(copy.hasNativeState(*rt));
+  EXPECT_EQ(copy.getNativeState<NativeState>(*rt), state);
+  EXPECT_EQ(copy.getProperty(*rt, "a").getNumber(), 1);
+
+  // The original object keeps its native state.
+  EXPECT_EQ(obj.getNativeState<NativeState>(*rt), state);
+
+  // A Serialized object can be deserialized many times, including into another
+  // runtime. Every copy shares the same instance.
+  auto copyInRt2 =
+      serializationInterface2->deserialize(serialized).getObject(*rt2);
+  ASSERT_TRUE(copyInRt2.hasNativeState(*rt2));
+  EXPECT_EQ(copyInRt2.getNativeState<NativeState>(*rt2), state);
+}
+
+TEST_P(HermesSerializationTest, SerializeNestedNativeState) {
+  auto outerState = std::make_shared<NativeState>();
+  auto innerState = std::make_shared<NativeState>();
+
+  auto outer = eval("({inner: {}, alias: null})").getObject(*rt);
+  auto inner = outer.getPropertyAsObject(*rt, "inner");
+  // The same inner object is reachable twice, so it is serialized once and
+  // referenced the second time.
+  outer.setProperty(*rt, "alias", inner);
+  outer.setNativeState(*rt, outerState);
+  inner.setNativeState(*rt, innerState);
+
+  auto copy = deserializeAsObject(
+      serializationInterface->serializeBound(Value(*rt, outer)));
+  EXPECT_EQ(copy.getNativeState<NativeState>(*rt), outerState);
+
+  auto innerCopy = copy.getPropertyAsObject(*rt, "inner");
+  EXPECT_EQ(innerCopy.getNativeState<NativeState>(*rt), innerState);
+
+  // The reference record must produce the same object, native state included.
+  auto aliasCopy = copy.getPropertyAsObject(*rt, "alias");
+  EXPECT_TRUE(Object::strictEquals(*rt, innerCopy, aliasCopy));
+}
+
+TEST_P(HermesSerializationTest, SerializeNativeStateOnExoticObjects) {
+  const char *sources[] = {
+      "[1, 2, 3]",
+      "new Map([[1, 2]])",
+      "new Set([1])",
+      "new Date(0)",
+      "new Int8Array([1, 2])",
+      "new Error('boom')",
+      "new Number(7)",
+  };
+  for (const char *source : sources) {
+    auto state = std::make_shared<NativeState>();
+    auto obj = eval(source).getObject(*rt);
+    obj.setNativeState(*rt, state);
+
+    auto copy = serializationInterface2
+                    ->deserialize(
+                        serializationInterface->serializeBound(Value(*rt, obj)))
+                    .getObject(*rt2);
+    ASSERT_TRUE(copy.hasNativeState(*rt2)) << source;
+    EXPECT_EQ(copy.getNativeState<NativeState>(*rt2), state) << source;
+  }
+}
+
+TEST_P(HermesSerializationTest, SerializeNativeStateWithTransfer) {
+  auto messageState = std::make_shared<NativeState>();
+  auto bufferState = std::make_shared<NativeState>();
+
+  auto message = eval("var ab = new ArrayBuffer(8); ({m: 1})").getObject(*rt);
+  message.setNativeState(*rt, messageState);
+
+  auto buffer = rt->global().getPropertyAsObject(*rt, "ab");
+  buffer.setNativeState(*rt, bufferState);
+  Array transfers = Array::createWithElements(*rt, Value(*rt, buffer));
+
+  auto serialized = serializationInterface->serializeBoundWithTransfer(
+      Value(*rt, message), transfers);
+  auto deserialized =
+      serializationInterface2->deserializeWithTransfer(serialized);
+
+  ASSERT_EQ(deserialized.length(*rt2), 2);
+  auto messageCopy = deserialized.getValueAtIndex(*rt2, 0).asObject(*rt2);
+  ASSERT_TRUE(messageCopy.hasNativeState(*rt2));
+  EXPECT_EQ(messageCopy.getNativeState<NativeState>(*rt2), messageState);
+
+  // A transferred ArrayBuffer carries its native state too.
+  auto bufferCopy = deserialized.getValueAtIndex(*rt2, 1).asObject(*rt2);
+  ASSERT_TRUE(bufferCopy.hasNativeState(*rt2));
+  EXPECT_EQ(bufferCopy.getNativeState<NativeState>(*rt2), bufferState);
+}
+
+TEST_P(HermesSerializationTest, SerializedNativeStateOutlivesSourceObject) {
+  std::weak_ptr<NativeState> state;
+  {
+    std::shared_ptr<Serialized> serialized;
+    {
+      auto obj = eval("({})").getObject(*rt);
+      auto original = std::make_shared<NativeState>();
+      state = original;
+      obj.setNativeState(*rt, original);
+      serialized = serializationInterface->serializeBound(Value(*rt, obj));
+    }
+    eval("gc()");
+    ASSERT_FALSE(state.expired());
+    auto copy = deserializeAsObject(serialized);
+    ASSERT_TRUE(copy.hasNativeState(*rt));
+    EXPECT_EQ(copy.getNativeState<NativeState>(*rt), state.lock());
+  }
+  eval("gc()");
+  for (int i = 0; i < 200 && !state.expired(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(state.expired());
+}
+
+TEST_P(HermesSerializationTest, BoundCloneWithDistinctShapes) {
+  auto input = eval(R"(
+    Array.from({length: 128}, (_, i) => {
+      const m = new Map(), other = new Map();
+      const key = 'p' + i;
+      m[key] = 1;
+      other[key] = 1;
+      other.extra = 2;
+      return m;
+    })
+  )");
+  auto state = std::make_shared<NativeState>();
+  input.getObject(*rt)
+      .getArray(*rt)
+      .getValueAtIndex(*rt, 127)
+      .getObject(*rt)
+      .setNativeState(*rt, state);
+  auto check = [&](Value copy) {
+    auto arr = copy.asObject(*rt2).asArray(*rt2);
+    ASSERT_EQ(arr.length(*rt2), 128);
+    EXPECT_FALSE(
+        arr.getValueAtIndex(*rt2, 0).asObject(*rt2).hasNativeState(*rt2));
+    auto last = arr.getValueAtIndex(*rt2, 127).asObject(*rt2);
+    ASSERT_TRUE(last.hasNativeState(*rt2));
+    EXPECT_EQ(last.getNativeState<NativeState>(*rt2), state);
+  };
+  check(serializationInterface2->deserialize(
+      serializationInterface->serializeBound(input)));
+  auto packet =
+      serializationInterface->serializeBoundWithTransfer(input, Array(*rt, 0));
+  check(
+      serializationInterface2->deserializeWithTransfer(packet).getValueAtIndex(
+          *rt2, 0));
+}
+
+TEST_P(HermesSerializationTest, BoundStateCapturedOnFirstVisit) {
+  auto original = std::make_shared<NativeState>();
+  auto replacement = std::make_shared<NativeState>();
+  rt->global().setProperty(
+      *rt,
+      "replaceState",
+      Function::createFromHostFunction(
+          *rt,
+          PropNameID::forAscii(*rt, "replaceState"),
+          1,
+          [replacement](
+              Runtime &runtime, const Value &, const Value *args, size_t) {
+            args[0].asObject(runtime).setNativeState(runtime, replacement);
+            return Value::undefined();
+          }));
+  for (bool transfer : {false, true}) {
+    auto input = eval(R"(
+      ({ child: {v: 1}, get later() {
+          this.child.v = 2;
+          replaceState(this.child);
+          return this.child;
+      } })
+    )");
+    auto child = input.getObject(*rt).getPropertyAsObject(*rt, "child");
+    child.setNativeState(*rt, original);
+    Value copy;
+    if (transfer) {
+      auto packet = serializationInterface->serializeBoundWithTransfer(
+          input, Array(*rt, 0));
+      copy = serializationInterface2->deserializeWithTransfer(packet)
+                 .getValueAtIndex(*rt2, 0);
+    } else {
+      copy = serializationInterface2->deserialize(
+          serializationInterface->serializeBound(input));
+    }
+    EXPECT_EQ(child.getNativeState<NativeState>(*rt), replacement);
+    auto result = copy.asObject(*rt2);
+    auto first = result.getPropertyAsObject(*rt2, "child");
+    auto alias = result.getPropertyAsObject(*rt2, "later");
+    EXPECT_TRUE(Object::strictEquals(*rt2, first, alias));
+    EXPECT_EQ(first.getProperty(*rt2, "v").getNumber(), 1);
+    ASSERT_TRUE(first.hasNativeState(*rt2));
+    EXPECT_EQ(first.getNativeState<NativeState>(*rt2), original);
+  }
+}
+
+TEST_P(HermesSerializationTest, SerializeNullNativeState) {
+  auto obj = eval("({})").getObject(*rt);
+  obj.setNativeState(*rt, nullptr);
+  auto copy =
+      serializationInterface2
+          ->deserialize(serializationInterface->serializeBound(Value(*rt, obj)))
+          .getObject(*rt2);
+  ASSERT_TRUE(copy.hasNativeState(*rt2));
+  EXPECT_EQ(copy.getNativeState<NativeState>(*rt2), nullptr);
+}
+
+TEST_P(HermesSerializationTest, SerializeManyNativeStates) {
+  constexpr int kCount = 5000;
+  auto arr = eval("Array.from({length: 5000}, () => ({}))")
+                 .getObject(*rt)
+                 .getArray(*rt);
+  std::vector<std::shared_ptr<NativeState>> states;
+  for (int i = 0; i < kCount; ++i) {
+    states.push_back(std::make_shared<NativeState>());
+    arr.getValueAtIndex(*rt, i).getObject(*rt).setNativeState(
+        *rt, states.back());
+  }
+  auto copy =
+      serializationInterface2
+          ->deserialize(serializationInterface->serializeBound(Value(*rt, arr)))
+          .getObject(*rt2)
+          .getArray(*rt2);
+  ASSERT_EQ(copy.size(*rt2), kCount);
+  for (int i = 0; i < kCount; ++i) {
+    EXPECT_EQ(
+        copy.getValueAtIndex(*rt2, i)
+            .getObject(*rt2)
+            .getNativeState<NativeState>(*rt2),
+        states[i]);
+  }
+}
+
+TEST_P(HermesSerializationTest, SerializeBoundWithoutNativeStates) {
+  auto serialized =
+      serializationInterface->serializeBound(Value(*rt, eval("({a: 1})")));
+  EXPECT_EQ(
+      deserializeAsObject(serialized).getProperty(*rt, "a").getNumber(), 1);
+
+  auto transferred = serializationInterface->serializeBoundWithTransfer(
+      Value(*rt, eval("({b: 2})")), Array(*rt, 0));
+  auto deserialized =
+      serializationInterface2->deserializeWithTransfer(transferred);
+  EXPECT_EQ(
+      deserialized.getValueAtIndex(*rt2, 0)
+          .getObject(*rt2)
+          .getProperty(*rt2, "b")
+          .getNumber(),
+      2);
+}
+
+TEST_P(HermesSerializationTest, SerializeDoesNotCopyNativeState) {
+  auto state = std::make_shared<NativeState>();
+  auto obj = eval("({})").getObject(*rt);
+  obj.setNativeState(*rt, state);
+
+  auto serialized = serializationInterface->serialize(Value(*rt, obj));
+  EXPECT_FALSE(deserializeAsObject(serialized).hasNativeState(*rt));
+
+  auto transferred = serializationInterface->serializeWithTransfer(
+      Value(*rt, obj), Array(*rt, 0));
+  auto deserialized =
+      serializationInterface2->deserializeWithTransfer(transferred);
+  EXPECT_FALSE(
+      deserialized.getValueAtIndex(*rt2, 0).getObject(*rt2).hasNativeState(
+          *rt2));
 }
 
 INSTANTIATE_TEST_CASE_P(
