@@ -13,7 +13,6 @@
 #include <hermes/VM/sh_config.h>
 #include <hermes/hermes.h>
 #include <hermes_sandbox/HermesSandboxRuntime.h>
-#include <jsi/SerializationDelegate.h>
 #include <jsi/decorator.h>
 #include <jsi/instrumentation.h>
 #include <jsi/test/testlib.h>
@@ -3444,8 +3443,7 @@ TEST_P(HermesSerializationTest, SerializeManyExternalBuffersWithTransfer) {
 }
 
 TEST_P(HermesSerializationTest, DelegateProxyDetection) {
-  auto *api = castInterface<IDelegatedSerialization>(rt.get());
-  ASSERT_NE(api, nullptr);
+  auto *api = serializationInterface;
   auto proxy = eval(R"(
     new Proxy([42], {
       has() { throw new Error("has"); },
@@ -3462,11 +3460,20 @@ TEST_P(HermesSerializationTest, DelegateProxyDetection) {
   EXPECT_FALSE(api->isProxy(Value(42)));
 }
 
+struct TestDelegate final : SerializationDelegate {
+  std::function<bool(uint32_t, const Value &)> onWrite;
+  std::function<Value(Runtime &, uint32_t)> onRead;
+
+  bool write(uint32_t id, const Value &value) override {
+    return onWrite(id, value);
+  }
+
+  Value read(Runtime &runtime, uint32_t id) const override {
+    return onRead(runtime, id);
+  }
+};
+
 TEST_P(HermesSerializationTest, DelegateMixedGraph) {
-  auto *writer = castInterface<IDelegatedSerialization>(rt.get());
-  auto *reader = castInterface<IDelegatedSerialization>(rt2.get());
-  ASSERT_NE(writer, nullptr);
-  ASSERT_NE(reader, nullptr);
   auto state = std::make_shared<NativeState>();
   auto input = eval(R"(
     var reads = 0;
@@ -3477,27 +3484,32 @@ TEST_P(HermesSerializationTest, DelegateMixedGraph) {
   )");
   input.getObject(*rt).setNativeState(*rt, state);
   int visits = 0;
+  int resolutions = 0;
   uint32_t external = 0;
+  auto delegate = std::make_shared<TestDelegate>();
+  delegate->onWrite = [&](uint32_t id, const Value &item) {
+    ++visits;
+    if (!item.getObject(*rt).isFunction(*rt))
+      return false;
+    external = id;
+    return true;
+  };
+  delegate->onRead = [&](Runtime &target, uint32_t id) {
+    EXPECT_EQ(&target, rt2.get());
+    EXPECT_EQ(id, external);
+    ++resolutions;
+    return Value(Object(target));
+  };
+  std::weak_ptr<TestDelegate> weak = delegate;
   auto serialized =
-      writer->serializeWithDelegate(input, [&](uint32_t id, const Value &item) {
-        ++visits;
-        if (!item.getObject(*rt).isFunction(*rt))
-          return false;
-        external = id;
-        return true;
-      });
+      serializationInterface->serializeWithDelegate(input, std::move(delegate));
+  EXPECT_FALSE(weak.expired());
   EXPECT_EQ(visits, 2);
   EXPECT_EQ(eval("reads").getNumber(), 1);
-  EXPECT_THROW(serializationInterface2->deserialize(serialized), JSError);
   for (int i = 0; i < 2; ++i) {
-    int resolutions = 0;
-    auto copy = reader->deserializeWithDelegate(serialized, [&](uint32_t id) {
-      EXPECT_EQ(id, external);
-      ++resolutions;
-      return Value(Object(*rt2));
-    });
+    auto copy = serializationInterface2->deserialize(serialized);
     auto obj = copy.getObject(*rt2);
-    EXPECT_EQ(resolutions, 1);
+    EXPECT_EQ(resolutions, i + 1);
     EXPECT_EQ(obj.getNativeState<NativeState>(*rt2), state);
     EXPECT_EQ(obj.getProperty(*rt2, "count").getNumber(), 1);
     EXPECT_TRUE(Value::strictEquals(*rt2, copy, obj.getProperty(*rt2, "self")));
@@ -3506,13 +3518,52 @@ TEST_P(HermesSerializationTest, DelegateMixedGraph) {
         obj.getProperty(*rt2, "callback"),
         obj.getProperty(*rt2, "alias")));
   }
+  serialized.reset();
+  EXPECT_TRUE(weak.expired());
+}
+
+TEST_P(HermesSerializationTest, DelegateOwnership) {
+  constexpr UUID oldUUID{0xd40fe0ec, 0xa47c, 0x42c9, 0x8c09, 0x661aeab832d8};
+  EXPECT_EQ(rt->castInterface(oldUUID), nullptr);
+  auto makePacket = [](int result) {
+    auto source = makeHermesRuntime();
+    auto *api = castInterface<ISerialization>(source.get());
+    auto delegate = std::make_shared<TestDelegate>();
+    delegate->onWrite = [](uint32_t, const Value &) { return true; };
+    delegate->onRead = [result](Runtime &, uint32_t id) {
+      EXPECT_EQ(id, 0u);
+      return Value(result);
+    };
+    return api->serializeWithDelegate(Object(*source), std::move(delegate));
+  };
+  auto first = makePacket(11);
+  auto second = makePacket(22);
+  EXPECT_EQ(serializationInterface->deserialize(second).getNumber(), 22);
+  EXPECT_EQ(serializationInterface2->deserialize(first).getNumber(), 11);
+  EXPECT_EQ(serializationInterface->deserialize(first).getNumber(), 11);
+}
+
+TEST_P(HermesSerializationTest, DelegateReleasesPacketDuringRead) {
+  std::shared_ptr<Serialized> packet;
+  auto delegate = std::make_shared<TestDelegate>();
+  std::weak_ptr<TestDelegate> weak = delegate;
+  delegate->onWrite = [](uint32_t, const Value &) { return true; };
+  delegate->onRead = [&](Runtime &, uint32_t) {
+    if (packet.use_count() == 1) {
+      ADD_FAILURE() << "Missing packet owner during delegated read";
+      return Value(0);
+    }
+    packet.reset();
+    EXPECT_FALSE(weak.expired());
+    return Value(42);
+  };
+  packet = serializationInterface->serializeWithDelegate(
+      Object(*rt), std::move(delegate));
+  EXPECT_EQ(serializationInterface2->deserialize(packet).getNumber(), 42);
+  EXPECT_TRUE(weak.expired());
 }
 
 TEST_P(HermesSerializationTest, DelegatePreservesResolvedNativeState) {
-  auto *writer = castInterface<IDelegatedSerialization>(rt.get());
-  auto *reader = castInterface<IDelegatedSerialization>(rt2.get());
-  ASSERT_NE(writer, nullptr);
-  ASSERT_NE(reader, nullptr);
   auto original = std::make_shared<NativeState>();
   auto resolved = std::make_shared<NativeState>();
   auto input = eval("({first: {}, external: {}})");
@@ -3521,23 +3572,22 @@ TEST_P(HermesSerializationTest, DelegatePreservesResolvedNativeState) {
   auto external = root.getPropertyAsObject(*rt, "external");
   first.setNativeState(*rt, original);
   external.setNativeState(*rt, original);
+  auto delegate = std::make_shared<TestDelegate>();
+  delegate->onWrite = [&](uint32_t, const Value &item) {
+    if (!Object::strictEquals(*rt, item.asObject(*rt), external)) {
+      return false;
+    }
+    first.setNativeState(*rt, std::make_shared<NativeState>());
+    return true;
+  };
+  delegate->onRead = [&](Runtime &target, uint32_t) {
+    Object result(target);
+    result.setNativeState(target, resolved);
+    return Value(std::move(result));
+  };
   auto packet =
-      writer->serializeWithDelegate(input, [&](uint32_t, const Value &item) {
-        if (!Object::strictEquals(*rt, item.asObject(*rt), external)) {
-          return false;
-        }
-        first.setNativeState(*rt, std::make_shared<NativeState>());
-        return true;
-      });
-  auto copy = reader
-                  ->deserializeWithDelegate(
-                      packet,
-                      [&](uint32_t) {
-                        Object result(*rt2);
-                        result.setNativeState(*rt2, resolved);
-                        return Value(std::move(result));
-                      })
-                  .asObject(*rt2);
+      serializationInterface->serializeWithDelegate(input, std::move(delegate));
+  auto copy = serializationInterface2->deserialize(packet).asObject(*rt2);
   auto firstCopy = copy.getPropertyAsObject(*rt2, "first");
   auto externalCopy = copy.getPropertyAsObject(*rt2, "external");
   ASSERT_TRUE(firstCopy.hasNativeState(*rt2));
@@ -3547,27 +3597,37 @@ TEST_P(HermesSerializationTest, DelegatePreservesResolvedNativeState) {
 }
 
 TEST_P(HermesSerializationTest, DelegateErrors) {
-  auto *api = castInterface<IDelegatedSerialization>(rt.get());
-  ASSERT_NE(api, nullptr);
+  auto *api = serializationInterface;
   EXPECT_THROW(
-      api->serializeWithDelegate(
-          eval("({})"),
-          [&](uint32_t, const Value &) -> bool {
-            throw JSError(*rt, "write");
-          }),
-      JSError);
+      api->serializeWithDelegate(eval("({})"), nullptr), JSINativeException);
+  auto failing = std::make_shared<TestDelegate>();
+  failing->onWrite = [&](uint32_t, const Value &) -> bool {
+    throw JSError(*rt, "write");
+  };
+  std::weak_ptr<TestDelegate> weak = failing;
+  EXPECT_THROW(
+      api->serializeWithDelegate(eval("({})"), std::move(failing)), JSError);
+  EXPECT_TRUE(weak.expired());
+
+  auto delegate = std::make_shared<TestDelegate>();
+  delegate->onWrite = [&](uint32_t, const Value &item) {
+    return item.getObject(*rt).isArrayBuffer(*rt);
+  };
+  int attempts = 0;
+  delegate->onRead = [&](Runtime &target, uint32_t) -> Value {
+    if (++attempts == 1)
+      throw JSError(target, "read");
+    if (attempts == 2)
+      return Value(1);
+    return target.global()
+        .getPropertyAsFunction(target, "ArrayBuffer")
+        .callAsConstructor(target, 4);
+  };
   auto serialized = api->serializeWithDelegate(
-      eval("new Uint8Array(4)"), [&](uint32_t, const Value &item) {
-        return item.getObject(*rt).isArrayBuffer(*rt);
-      });
-  EXPECT_THROW(
-      api->deserializeWithDelegate(
-          serialized, [&](uint32_t) -> Value { throw JSError(*rt, "read"); }),
-      JSError);
-  EXPECT_THROW(
-      api->deserializeWithDelegate(
-          serialized, [](uint32_t) { return Value(1); }),
-      JSError);
+      eval("new Uint8Array(4)"), std::move(delegate));
+  EXPECT_THROW(api->deserialize(serialized), JSError);
+  EXPECT_THROW(api->deserialize(serialized), JSError);
+  EXPECT_TRUE(api->deserialize(serialized).isObject());
 }
 
 TEST_P(HermesSerializationTest, SerializeNativeState) {

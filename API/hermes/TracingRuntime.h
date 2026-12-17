@@ -193,6 +193,10 @@ class TracingRuntime : public jsi::RuntimeDecorator<jsi::Runtime>
   /// @}
 
 #ifdef JSI_UNSTABLE
+  bool isProxy(const jsi::Value &value) const override;
+  std::shared_ptr<jsi::Serialized> serializeWithDelegate(
+      const jsi::Value &value,
+      std::shared_ptr<jsi::SerializationDelegate> delegate) override;
   std::shared_ptr<jsi::Serialized> serialize(const jsi::Value &value) override;
   jsi::Value deserialize(
       const std::shared_ptr<jsi::Serialized> &serialized) override;

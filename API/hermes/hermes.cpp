@@ -6,7 +6,6 @@
  */
 
 #include <hermes/hermes.h>
-#include <jsi/SerializationDelegate.h>
 
 #include "llvh/ADT/ArrayRef.h"
 #include "llvh/Support/Compiler.h"
@@ -216,6 +215,10 @@ class HermesSerialized : public jsi::Serialized {
     return {};
   }
 
+  virtual const jsi::SerializationDelegate *delegate() const {
+    return nullptr;
+  }
+
   static const void *getHermesSerializedSecret() {
     static const uint8_t hidden = 0;
     return &hidden;
@@ -248,7 +251,7 @@ class HermesSerialized : public jsi::Serialized {
   }
 };
 
-class BoundHermesSerialized final : public HermesSerialized {
+class BoundHermesSerialized : public HermesSerialized {
  public:
   BoundHermesSerialized(vm::SerializedValue &value, NativeStates states)
       : HermesSerialized(value), states_(std::move(states)) {}
@@ -259,6 +262,23 @@ class BoundHermesSerialized final : public HermesSerialized {
 
  private:
   NativeStates states_;
+};
+
+class DelegatedHermesSerialized final : public BoundHermesSerialized {
+ public:
+  DelegatedHermesSerialized(
+      vm::SerializedValue &value,
+      NativeStates states,
+      std::shared_ptr<const jsi::SerializationDelegate> delegate)
+      : BoundHermesSerialized(value, std::move(states)),
+        delegate_(std::move(delegate)) {}
+
+  const jsi::SerializationDelegate *delegate() const override {
+    return delegate_.get();
+  }
+
+ private:
+  std::shared_ptr<const jsi::SerializationDelegate> delegate_;
 };
 #endif
 } // namespace
@@ -329,7 +349,6 @@ class HermesRuntimeImpl final : public HermesRuntime,
 #ifdef JSI_UNSTABLE
     ,
                                 public jsi::ISerialization,
-                                public jsi::IDelegatedSerialization,
                                 private IHermesTracingHelpers
 #endif
 {
@@ -787,10 +806,7 @@ class HermesRuntimeImpl final : public HermesRuntime,
   }
   std::shared_ptr<jsi::Serialized> serializeWithDelegate(
       const jsi::Value &value,
-      const Write &write) override;
-  jsi::Value deserializeWithDelegate(
-      const std::shared_ptr<jsi::Serialized> &serialized,
-      const Read &read) override;
+      std::shared_ptr<jsi::SerializationDelegate> delegate) override;
   std::shared_ptr<jsi::Serialized> serialize(const jsi::Value &value) override;
   jsi::Value deserialize(
       const std::shared_ptr<jsi::Serialized> &serialized) override;
@@ -1715,8 +1731,6 @@ jsi::ICast *HermesRuntimeImpl::castInterface(const jsi::UUID &interfaceUUID) {
 #ifdef JSI_UNSTABLE
   else if (interfaceUUID == ISerialization::uuid) {
     return static_cast<ISerialization *>(this);
-  } else if (interfaceUUID == IDelegatedSerialization::uuid) {
-    return static_cast<IDelegatedSerialization *>(this);
   } else if (interfaceUUID == IHermesTracingHelpers::uuid) {
     return static_cast<IHermesTracingHelpers *>(this);
   }
@@ -1753,17 +1767,13 @@ std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serialize(
 
 jsi::Value HermesRuntimeImpl::deserialize(
     const std::shared_ptr<jsi::Serialized> &serialized) {
-  return deserializeWithDelegate(serialized, {});
-}
-
-jsi::Value HermesRuntimeImpl::deserializeWithDelegate(
-    const std::shared_ptr<jsi::Serialized> &serialized,
-    const Read &read) {
   auto &packet = HermesSerialized::get(serialized.get());
+  const auto *delegate = packet.delegate();
+  const auto keepAlive = delegate ? serialized : nullptr;
   vm::GCScope gcScope(runtime_);
   auto resolve = [&](uint32_t id) -> vm::CallResult<vm::HermesValue> {
     try {
-      return hvFromValue(read(id));
+      return hvFromValue(delegate->read(*this, id));
     } catch (const jsi::JSError &error) {
       return runtime_.setThrownValue(hvFromValue(error.value()));
     } catch (const std::exception &error) {
@@ -1772,7 +1782,7 @@ jsi::Value HermesRuntimeImpl::deserializeWithDelegate(
     }
   };
   vm::DeserializedObjects objects(
-      read ? vm::ReadExternal{resolve} : vm::ReadExternal{});
+      delegate ? vm::ReadExternal{resolve} : vm::ReadExternal{});
   auto result = vm::deserialize(runtime_, packet.serialized_, objects);
   checkStatus(result.getStatus());
   auto value = valueFromHermesValue(*result);
@@ -1804,13 +1814,16 @@ jsi::Array HermesRuntimeImpl::deserializeWithTransfer(
 
 std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithDelegate(
     const jsi::Value &value,
-    const Write &write) {
+    std::shared_ptr<jsi::SerializationDelegate> delegate) {
+  if (!delegate) {
+    throw jsi::JSINativeException("Serialization delegate cannot be null");
+  }
   vm::GCScope gcScope(runtime_);
   vm::PinnedHermesValue numberStorage;
   NativeStates nativeStates;
   auto visit = [&](uint32_t id, vm::Handle<> input) -> vm::CallResult<bool> {
     try {
-      return write(id, valueFromHermesValue(*input));
+      return delegate->write(id, valueFromHermesValue(*input));
     } catch (const jsi::JSError &error) {
       return runtime_.setThrownValue(hvFromValue(error.value()));
     } catch (const std::exception &error) {
@@ -1824,8 +1837,8 @@ std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithDelegate(
       collectNativeStates(nativeStates),
       visit);
   checkStatus(result.getStatus());
-  return std::make_shared<BoundHermesSerialized>(
-      *result, std::move(nativeStates));
+  return std::make_shared<DelegatedHermesSerialized>(
+      *result, std::move(nativeStates), std::move(delegate));
 }
 
 std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeBound(
@@ -1879,6 +1892,9 @@ const vm::SerializedValue *HermesRuntimeImpl::getHermesSerializedValue(
     const jsi::Serialized &serialized) const {
   auto *hermesSerialized = HermesSerialized::fromSerialized(
       const_cast<jsi::Serialized &>(serialized));
+  if (hermesSerialized && hermesSerialized->delegate()) {
+    throw std::logic_error("Cannot trace delegated deserialization.");
+  }
   return hermesSerialized ? &hermesSerialized->serialized_ : nullptr;
 }
 

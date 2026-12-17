@@ -273,6 +273,13 @@ class JSI_EXPORT Serialized {
   virtual ~Serialized() = default;
 };
 
+class JSI_EXPORT SerializationDelegate {
+ public:
+  virtual bool write(uint32_t id, const Value& value) = 0;
+  virtual Value read(Runtime& runtime, uint32_t id) const = 0;
+  virtual ~SerializationDelegate() = default;
+};
+
 /// Provides a set of APIs that allows copying objects between different
 /// runtime instances. The runtimes instances must be of the same type. As an
 /// example, a serialized object from Hermes runtime may only be deserialized by
@@ -280,11 +287,11 @@ class JSI_EXPORT Serialized {
 class JSI_EXPORT ISerialization : public ICast {
  public:
   static constexpr jsi::UUID uuid{
-      0xd40fe0ec,
-      0xa47c,
-      0x42c9,
-      0x8c09,
-      0x661aeab832d8};
+      0xc519f09a,
+      0xc3cd,
+      0x4ca1,
+      0x82e0,
+      0xc0efa19bc9f1};
 
   /// Serializes the given Value \p value using the structured clone algorithm.
   /// It returns a shared pointer of an opaque Serialized object that can be
@@ -337,6 +344,11 @@ class JSI_EXPORT ISerialization : public ICast {
   virtual std::unique_ptr<Serialized> serializeBoundWithTransfer(
       const Value& value,
       const Array& transferList) = 0;
+
+  virtual bool isProxy(const Value& value) const = 0;
+  virtual std::shared_ptr<Serialized> serializeWithDelegate(
+      const Value& value,
+      std::shared_ptr<SerializationDelegate> delegate) = 0;
 
  protected:
   ~ISerialization() = default;

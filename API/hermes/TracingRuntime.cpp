@@ -1229,6 +1229,16 @@ jsi::ICast *TracingRuntime::castInterface(const jsi::UUID &interfaceUUID) {
 }
 
 #ifdef JSI_UNSTABLE
+bool TracingRuntime::isProxy(const jsi::Value &value) const {
+  return jsi::dynamicInterfaceCast<ISerialization>(runtime_)->isProxy(value);
+}
+
+std::shared_ptr<jsi::Serialized> TracingRuntime::serializeWithDelegate(
+    const jsi::Value &,
+    std::shared_ptr<jsi::SerializationDelegate>) {
+  throw std::logic_error("Cannot trace delegated serialization.");
+}
+
 std::shared_ptr<jsi::Serialized> TracingRuntime::serialize(
     const jsi::Value &value) {
   auto serializationInterface =
@@ -1248,7 +1258,9 @@ jsi::Value TracingRuntime::deserialize(
   assert(
       serializationInterface &&
       "Underlying runtime does not implement ISerialization interface");
-  auto retVal = serializationInterface->deserialize(serialized);
+  if (!serialized) {
+    throw jsi::JSINativeException("serialized cannot be null");
+  }
 
   auto tracingHelperInterface =
       jsi::dynamicInterfaceCast<IHermesTracingHelpers>(runtime_);
@@ -1257,6 +1269,7 @@ jsi::Value TracingRuntime::deserialize(
       "Underlying runtime does not implement IHermesTracingHelpers interface");
   const ::hermes::vm::SerializedValue *serializedValue =
       tracingHelperInterface->getHermesSerializedValue(*serialized);
+  auto retVal = serializationInterface->deserialize(serialized);
   trace_.emplace_back<SynthTrace::DeserializeRecord>(
       getTimeSinceStart(),
       serializedValue->offsets,
