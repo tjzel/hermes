@@ -2714,6 +2714,28 @@ TEST_F(SynthTraceReplayTest, SerializeReplay) {
   }
 }
 
+TEST_F(SynthTraceEnvironmentTest, RejectDelegatedSerialization) {
+  struct Delegate final : jsi::SerializationDelegate {
+    bool write(uint32_t, const jsi::Value &) override {
+      return true;
+    }
+    jsi::Value read(jsi::Runtime &, uint32_t) const override {
+      ADD_FAILURE();
+      return jsi::Value::undefined();
+    }
+  };
+  auto *traced = jsi::castInterface<jsi::ISerialization>(traceRt.get());
+  auto *plain = jsi::castInterface<jsi::ISerialization>(plainRt.get());
+  EXPECT_TRUE(traced->isProxy(eval(*traceRt, "new Proxy({}, {})")));
+  EXPECT_THROW(
+      traced->serializeWithDelegate(
+          jsi::Object(*traceRt), std::make_shared<Delegate>()),
+      std::logic_error);
+  auto packet = plain->serializeWithDelegate(
+      jsi::Object(*plainRt), std::make_shared<Delegate>());
+  EXPECT_THROW(traced->deserialize(packet), std::logic_error);
+}
+
 TEST_F(SynthTraceReplayTest, SerializeBoundReplay) {
   auto state = std::make_shared<jsi::NativeState>();
   {

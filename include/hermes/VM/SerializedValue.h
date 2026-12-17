@@ -21,9 +21,13 @@ namespace vm {
 using SerializedObjectCallback =
     llvh::function_ref<void(uint32_t, Handle<JSObject>)>;
 
+using WriteExternal = llvh::function_ref<CallResult<bool>(uint32_t, Handle<>)>;
+using ReadExternal = llvh::function_ref<CallResult<HermesValue>(uint32_t)>;
+
 class DeserializedObjects final {
  public:
-  DeserializedObjects() = default;
+  explicit DeserializedObjects(ReadExternal read = {}) : read(read) {}
+  const ReadExternal read;
   DeserializedObjects(const DeserializedObjects &) = delete;
   DeserializedObjects &operator=(const DeserializedObjects &) = delete;
   ~DeserializedObjects();
@@ -103,6 +107,7 @@ class SerializedValue {
     Array,
     Object,
     Reference,
+    External,
     LastPrimitive = PrimitiveString,
     TypedArray_first = DataView + 1,
     TypedArray_last = Map - 1,
@@ -135,7 +140,8 @@ class SerializedValue {
 CallResult<SerializedValue> serialize_RJS(
     Runtime &runtime,
     Handle<> value,
-    SerializedObjectCallback onObject = {});
+    SerializedObjectCallback onObject = {},
+    WriteExternal write = {});
 
 /// Deserializes the SerializedValue \p serialized following the structure clone
 /// algorithm. The SerializedValue \p serialized must be created by

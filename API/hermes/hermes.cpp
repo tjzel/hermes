@@ -215,6 +215,10 @@ class HermesSerialized : public jsi::Serialized {
     return {};
   }
 
+  virtual const jsi::SerializationDelegate *delegate() const {
+    return nullptr;
+  }
+
   static const void *getHermesSerializedSecret() {
     static const uint8_t hidden = 0;
     return &hidden;
@@ -247,7 +251,7 @@ class HermesSerialized : public jsi::Serialized {
   }
 };
 
-class BoundHermesSerialized final : public HermesSerialized {
+class BoundHermesSerialized : public HermesSerialized {
  public:
   BoundHermesSerialized(vm::SerializedValue &value, NativeStates states)
       : HermesSerialized(value), states_(std::move(states)) {}
@@ -258,6 +262,23 @@ class BoundHermesSerialized final : public HermesSerialized {
 
  private:
   NativeStates states_;
+};
+
+class DelegatedHermesSerialized final : public BoundHermesSerialized {
+ public:
+  DelegatedHermesSerialized(
+      vm::SerializedValue &value,
+      NativeStates states,
+      std::shared_ptr<const jsi::SerializationDelegate> delegate)
+      : BoundHermesSerialized(value, std::move(states)),
+        delegate_(std::move(delegate)) {}
+
+  const jsi::SerializationDelegate *delegate() const override {
+    return delegate_.get();
+  }
+
+ private:
+  std::shared_ptr<const jsi::SerializationDelegate> delegate_;
 };
 #endif
 } // namespace
@@ -779,6 +800,11 @@ class HermesRuntimeImpl final : public HermesRuntime,
   ICast *castInterface(const jsi::UUID &interfaceUUID) override;
 
 #ifdef JSI_UNSTABLE
+  jsi::SerializationDelegate::Kind getSerializationKind(
+      const jsi::Value &value) const override;
+  std::shared_ptr<jsi::Serialized> serializeWithDelegate(
+      const jsi::Value &value,
+      std::shared_ptr<jsi::SerializationDelegate> delegate) override;
   std::shared_ptr<jsi::Serialized> serialize(const jsi::Value &value) override;
   jsi::Value deserialize(
       const std::shared_ptr<jsi::Serialized> &serialized) override;
@@ -1740,8 +1766,21 @@ std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serialize(
 jsi::Value HermesRuntimeImpl::deserialize(
     const std::shared_ptr<jsi::Serialized> &serialized) {
   auto &packet = HermesSerialized::get(serialized.get());
+  const auto *delegate = packet.delegate();
+  const auto keepAlive = delegate ? serialized : nullptr;
   vm::GCScope gcScope(runtime_);
-  vm::DeserializedObjects objects;
+  auto resolve = [&](uint32_t id) -> vm::CallResult<vm::HermesValue> {
+    try {
+      return hvFromValue(delegate->read(*this, id));
+    } catch (const jsi::JSError &error) {
+      return runtime_.setThrownValue(hvFromValue(error.value()));
+    } catch (const std::exception &error) {
+      llvh::SmallVector<llvh::UTF16, 16> buf;
+      return runtime_.raiseError(utf16FromErrorWhat(error, buf));
+    }
+  };
+  vm::DeserializedObjects objects(
+      delegate ? vm::ReadExternal{resolve} : vm::ReadExternal{});
   auto result = vm::deserialize(runtime_, packet.serialized_, objects);
   checkStatus(result.getStatus());
   auto value = valueFromHermesValue(*result);
@@ -1769,6 +1808,90 @@ jsi::Array HermesRuntimeImpl::deserializeWithTransfer(
   auto array = add<jsi::Array>(result->getHermesValue());
   attachNativeStates(packet.nativeStates(), objects);
   return array;
+}
+
+static jsi::SerializationDelegate::Kind serializationKind(
+    vm::Runtime &runtime,
+    vm::JSObject *obj) {
+  using Kind = jsi::SerializationDelegate::Kind;
+  if (!obj)
+    return Kind::Symbol;
+  if (obj->isProxyObject())
+    return Kind::Proxy;
+  if (obj->isHostObject())
+    return Kind::HostObject;
+  switch (obj->getKind()) {
+    case vm::CellKind::JSObjectKind:
+      return obj->getParent(runtime) == *runtime.objectPrototype
+          ? Kind::PlainObject
+          : Kind::Other;
+    case vm::CellKind::JSArrayKind:
+      return Kind::Array;
+    case vm::CellKind::JSMapKind:
+      return obj->getParent(runtime) == *runtime.mapPrototype ? Kind::Map
+                                                              : Kind::Other;
+    case vm::CellKind::JSSetKind:
+      return obj->getParent(runtime) == *runtime.setPrototype ? Kind::Set
+                                                              : Kind::Other;
+    case vm::CellKind::JSArrayBufferKind:
+    case vm::CellKind::JSDataViewKind:
+      return Kind::ArrayBuffer;
+    case vm::CellKind::JSRegExpKind:
+      return Kind::RegExp;
+    default:
+      if (vm::vmisa<vm::JSTypedArrayBase>(obj))
+        return Kind::ArrayBuffer;
+      return vm::vmisa<vm::Callable>(obj) ? Kind::Function : Kind::Other;
+  }
+}
+
+jsi::SerializationDelegate::Kind HermesRuntimeImpl::getSerializationKind(
+    const jsi::Value &value) const {
+  using Kind = jsi::SerializationDelegate::Kind;
+  if (!value.isObject())
+    return value.isSymbol() ? Kind::Symbol : Kind::Primitive;
+  return serializationKind(runtime_, vm::vmcast<vm::JSObject>(phv(value)));
+}
+
+std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithDelegate(
+    const jsi::Value &value,
+    std::shared_ptr<jsi::SerializationDelegate> delegate) {
+  if (!delegate) {
+    throw jsi::JSINativeException("Serialization delegate cannot be null");
+  }
+  vm::GCScope gcScope(runtime_);
+  vm::PinnedHermesValue numberStorage;
+  NativeStates nativeStates;
+  using Kind = jsi::SerializationDelegate::Kind;
+  const auto interests = delegate->interests();
+  auto collect = collectNativeStates(nativeStates);
+  auto visit = [&](uint32_t id, vm::Handle<> input) -> vm::CallResult<bool> {
+    auto obj = vm::Handle<vm::JSObject>::dyn_vmcast(input);
+    bool selected = interests == Kind::All ||
+        (interests & serializationKind(runtime_, *obj));
+    if (!selected && (interests & Kind::WithNativeState)) {
+      if (!obj || !findNativeState(obj))
+        return false;
+      selected = true;
+    }
+    try {
+      if (selected && delegate->write(id, valueFromHermesValue(*input)))
+        return true;
+      if (obj)
+        collect(id, obj);
+      return false;
+    } catch (const jsi::JSError &error) {
+      return runtime_.setThrownValue(hvFromValue(error.value()));
+    } catch (const std::exception &error) {
+      llvh::SmallVector<llvh::UTF16, 16> buf;
+      return runtime_.raiseError(utf16FromErrorWhat(error, buf));
+    }
+  };
+  auto result = vm::serialize_RJS(
+      runtime_, vmHandleFromValue(value, &numberStorage), {}, visit);
+  checkStatus(result.getStatus());
+  return std::make_shared<DelegatedHermesSerialized>(
+      *result, std::move(nativeStates), std::move(delegate));
 }
 
 std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeBound(
@@ -1822,6 +1945,9 @@ const vm::SerializedValue *HermesRuntimeImpl::getHermesSerializedValue(
     const jsi::Serialized &serialized) const {
   auto *hermesSerialized = HermesSerialized::fromSerialized(
       const_cast<jsi::Serialized &>(serialized));
+  if (hermesSerialized && hermesSerialized->delegate()) {
+    throw std::logic_error("Cannot trace delegated deserialization.");
+  }
   return hermesSerialized ? &hermesSerialized->serialized_ : nullptr;
 }
 

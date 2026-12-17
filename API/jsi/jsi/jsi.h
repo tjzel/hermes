@@ -273,6 +273,34 @@ class JSI_EXPORT Serialized {
   virtual ~Serialized() = default;
 };
 
+class JSI_EXPORT SerializationDelegate {
+ public:
+  enum Kind : uint32_t {
+    Symbol = 1u << 0,
+    Function = 1u << 1,
+    HostObject = 1u << 2,
+    Proxy = 1u << 3,
+    PlainObject = 1u << 4,
+    Array = 1u << 5,
+    Map = 1u << 6,
+    Set = 1u << 7,
+    Other = 1u << 8,
+    WithNativeState = 1u << 9,
+    ArrayBuffer = 1u << 10,
+    RegExp = 1u << 11,
+    Primitive = 1u << 12,
+    All = ~uint32_t{0},
+  };
+
+  virtual uint32_t interests() const {
+    return All;
+  }
+
+  virtual bool write(uint32_t id, const Value& value) = 0;
+  virtual Value read(Runtime& runtime, uint32_t id) const = 0;
+  virtual ~SerializationDelegate() = default;
+};
+
 /// Provides a set of APIs that allows copying objects between different
 /// runtime instances. The runtimes instances must be of the same type. As an
 /// example, a serialized object from Hermes runtime may only be deserialized by
@@ -280,11 +308,11 @@ class JSI_EXPORT Serialized {
 class JSI_EXPORT ISerialization : public ICast {
  public:
   static constexpr jsi::UUID uuid{
-      0xd40fe0ec,
-      0xa47c,
-      0x42c9,
-      0x8c09,
-      0x661aeab832d8};
+      0x1bff3bed,
+      0xc3bf,
+      0x4045,
+      0xbf48,
+      0xe0627d95eb9f};
 
   /// Serializes the given Value \p value using the structured clone algorithm.
   /// It returns a shared pointer of an opaque Serialized object that can be
@@ -337,6 +365,17 @@ class JSI_EXPORT ISerialization : public ICast {
   virtual std::unique_ptr<Serialized> serializeBoundWithTransfer(
       const Value& value,
       const Array& transferList) = 0;
+
+  virtual SerializationDelegate::Kind getSerializationKind(
+      const Value& value) const = 0;
+
+  bool isProxy(const Value& value) const {
+    return getSerializationKind(value) == SerializationDelegate::Kind::Proxy;
+  }
+
+  virtual std::shared_ptr<Serialized> serializeWithDelegate(
+      const Value& value,
+      std::shared_ptr<SerializationDelegate> delegate) = 0;
 
  protected:
   ~ISerialization() = default;
