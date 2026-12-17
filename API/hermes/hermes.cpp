@@ -800,10 +800,8 @@ class HermesRuntimeImpl final : public HermesRuntime,
   ICast *castInterface(const jsi::UUID &interfaceUUID) override;
 
 #ifdef JSI_UNSTABLE
-  bool isProxy(const jsi::Value &value) const override {
-    return value.isObject() &&
-        vm::vmcast<vm::JSObject>(phv(value))->isProxyObject();
-  }
+  jsi::SerializationDelegate::Kind getSerializationKind(
+      const jsi::Value &value) const override;
   std::shared_ptr<jsi::Serialized> serializeWithDelegate(
       const jsi::Value &value,
       std::shared_ptr<jsi::SerializationDelegate> delegate) override;
@@ -1835,9 +1833,24 @@ static jsi::SerializationDelegate::Kind serializationKind(
     case vm::CellKind::JSSetKind:
       return obj->getParent(runtime) == *runtime.setPrototype ? Kind::Set
                                                               : Kind::Other;
+    case vm::CellKind::JSArrayBufferKind:
+    case vm::CellKind::JSDataViewKind:
+      return Kind::ArrayBuffer;
+    case vm::CellKind::JSRegExpKind:
+      return Kind::RegExp;
     default:
+      if (vm::vmisa<vm::JSTypedArrayBase>(obj))
+        return Kind::ArrayBuffer;
       return vm::vmisa<vm::Callable>(obj) ? Kind::Function : Kind::Other;
   }
+}
+
+jsi::SerializationDelegate::Kind HermesRuntimeImpl::getSerializationKind(
+    const jsi::Value &value) const {
+  using Kind = jsi::SerializationDelegate::Kind;
+  if (!value.isObject())
+    return value.isSymbol() ? Kind::Symbol : Kind::Primitive;
+  return serializationKind(runtime_, vm::vmcast<vm::JSObject>(phv(value)));
 }
 
 std::shared_ptr<jsi::Serialized> HermesRuntimeImpl::serializeWithDelegate(

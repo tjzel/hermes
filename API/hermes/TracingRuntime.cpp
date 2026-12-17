@@ -1229,8 +1229,10 @@ jsi::ICast *TracingRuntime::castInterface(const jsi::UUID &interfaceUUID) {
 }
 
 #ifdef JSI_UNSTABLE
-bool TracingRuntime::isProxy(const jsi::Value &value) const {
-  return jsi::dynamicInterfaceCast<ISerialization>(runtime_)->isProxy(value);
+jsi::SerializationDelegate::Kind TracingRuntime::getSerializationKind(
+    const jsi::Value &value) const {
+  return jsi::dynamicInterfaceCast<ISerialization>(runtime_)
+      ->getSerializationKind(value);
 }
 
 std::shared_ptr<jsi::Serialized> TracingRuntime::serializeWithDelegate(

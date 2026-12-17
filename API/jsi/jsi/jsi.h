@@ -286,6 +286,9 @@ class JSI_EXPORT SerializationDelegate {
     Set = 1u << 7,
     Other = 1u << 8,
     WithNativeState = 1u << 9,
+    ArrayBuffer = 1u << 10,
+    RegExp = 1u << 11,
+    Primitive = 1u << 12,
     All = ~uint32_t{0},
   };
 
@@ -305,11 +308,11 @@ class JSI_EXPORT SerializationDelegate {
 class JSI_EXPORT ISerialization : public ICast {
  public:
   static constexpr jsi::UUID uuid{
-      0x5bc617a1,
-      0xfea6,
-      0x4693,
-      0x8726,
-      0x864c7a48ddda};
+      0x1bff3bed,
+      0xc3bf,
+      0x4045,
+      0xbf48,
+      0xe0627d95eb9f};
 
   /// Serializes the given Value \p value using the structured clone algorithm.
   /// It returns a shared pointer of an opaque Serialized object that can be
@@ -363,7 +366,13 @@ class JSI_EXPORT ISerialization : public ICast {
       const Value& value,
       const Array& transferList) = 0;
 
-  virtual bool isProxy(const Value& value) const = 0;
+  virtual SerializationDelegate::Kind getSerializationKind(
+      const Value& value) const = 0;
+
+  bool isProxy(const Value& value) const {
+    return getSerializationKind(value) == SerializationDelegate::Kind::Proxy;
+  }
+
   virtual std::shared_ptr<Serialized> serializeWithDelegate(
       const Value& value,
       std::shared_ptr<SerializationDelegate> delegate) = 0;
