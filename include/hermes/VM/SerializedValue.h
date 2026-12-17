@@ -12,17 +12,35 @@
 #include "hermes/VM/Operations.h"
 #include "hermes/VM/Runtime.h"
 
+#include "llvh/ADT/DenseMap.h"
 #include "llvh/ADT/STLExtras.h"
 
 namespace hermes {
 namespace vm {
 
-/// Optional last argument of the functions below. After the whole value is
-/// (de)serialized, it is called for every JS object in it, including the
-/// transferred ones, with the object's serialization ID. An object gets the
-/// same ID in serialization and deserialization.
 using SerializedObjectCallback =
-    llvh::function_ref<ExecutionStatus(uint32_t id, Handle<JSObject> obj)>;
+    llvh::function_ref<void(uint32_t, Handle<JSObject>)>;
+
+class DeserializedObjects final {
+ public:
+  DeserializedObjects() = default;
+  DeserializedObjects(const DeserializedObjects &) = delete;
+  DeserializedObjects &operator=(const DeserializedObjects &) = delete;
+  ~DeserializedObjects();
+
+  void add(uint32_t id, SerializationManagedValue *value) {
+    values_[id] = value;
+  }
+
+  SerializationManagedValue *lookup(uint32_t id) const {
+    return values_.lookup(id);
+  }
+
+  Handle<JSObject> getObject(uint32_t id) const;
+
+ private:
+  llvh::DenseMap<uint32_t, SerializationManagedValue *> values_;
+};
 
 /// Produced by serialized or serializedWithTransfer, this encapsulates all
 /// serialized data of JS Value and, if applicable, any transferred JS Values.
@@ -126,7 +144,7 @@ CallResult<SerializedValue> serialize_RJS(
 CallResult<HermesValue> deserialize(
     Runtime &runtime,
     const SerializedValue &serialized,
-    SerializedObjectCallback onObject = {});
+    DeserializedObjects &objects);
 
 /// Serializes a HermesValue \p value. Given the length property of \p
 /// transferList, it will transfer everything at index [0, length - 1] out of
@@ -150,7 +168,7 @@ CallResult<SerializedValue> serializeWithTransfer_RJS(
 CallResult<PseudoHandle<JSArray>> deserializeWithTransfer(
     Runtime &runtime,
     SerializedValue &serialized,
-    SerializedObjectCallback onObject = {});
+    DeserializedObjects &objects);
 
 } // namespace vm
 } // namespace hermes
